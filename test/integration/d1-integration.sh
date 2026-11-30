@@ -292,7 +292,6 @@ deploy_purge_status="$(curl --max-time 30 --silent --output /dev/null \
   --request POST \
   --header 'content-type: application/json' \
   --header 'authorization: MinshopDeploy invalid' \
-  --data '{}' \
   "http://127.0.0.1:$test_port/api/internal/cache-purge")"
 if [[ "$deploy_purge_status" != "401" ]]; then
   echo "D1 integration failed: unsigned deploy purge returned $deploy_purge_status" >&2

@@ -110,7 +110,6 @@ async function purgeAfterDeploy(origin, secret) {
           authorization,
           'content-type': 'application/json',
         },
-        body: '{}',
       });
       if (response.ok) {
         console.log('✓ Cross-version Worker cache purged.');
