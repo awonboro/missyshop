@@ -8,6 +8,7 @@ import { formatWeightValue, type WeightUnit } from '../../features/shipping/weig
 import { countryOptions } from '../../features/shipping/countries';
 import {
   SHIPPING_LIMITS,
+  buildTimeShippingDocument,
   documentToForm,
   errorsFor,
   fingerprintRawConfig,
@@ -47,8 +48,11 @@ function blankZone(token: string) {
     token,
     name: '',
     countries: [] as string[],
+    regionsValue: '',
     rates: [blankRate(`${token}_r1`)],
     freeOverValue: '',
+    freeMaxWeightValue: '',
+    freePrepaidOnly: false,
   };
 }
 
@@ -63,7 +67,7 @@ function initialModel(): ShippingFormModel {
   if (parsed.status === 'valid') {
     return documentToForm(parsed.config, currency, unit, formatWeightValue);
   }
-  return migrationCandidate(config.shipping, settings?.shippingEnabled ?? null, currency);
+  return migrationCandidate(config.shipping, settings?.shippingEnabled ?? null, currency, unit);
 }
 
 let model: ShippingFormModel = initialModel();
@@ -176,7 +180,7 @@ if (Astro.request.method === 'POST') {
         conflict = true;
         notice = 'Shipping changed in another tab. Reload and review those changes before saving yours.';
       } else if (result.reason === 'too_large') {
-        notice = 'That configuration is too large to store. Remove some zones or countries.';
+        notice = 'That configuration is too large to store. Remove some zones or destinations.';
       } else {
         errors = result.errors ?? [];
       }
@@ -186,36 +190,9 @@ if (Astro.request.method === 'POST') {
 } else if (parsed.status !== 'valid') {
   // Pre-populate errors on the inherited configuration so the merchant sees what
   // needs fixing before they submit anything.
-  const preview = parseModelForPreview(model);
+  const preview = validateShippingDocument(buildTimeShippingDocument({ ...config.shipping, enabled: model.enabled }));
   errors = preview;
   prepopulated = preview.length > 0;
-}
-
-function parseModelForPreview(m: ShippingFormModel): ShippingValidationError[] {
-  return validateShippingDocument({
-    schema: 2,
-    revision: m.revision + 1,
-    enabled: m.enabled,
-    packageWeightGrams: 0,
-    zones: m.zones.map((z) => ({
-      name: z.name,
-      countries: z.countries,
-      freeOverCents: z.freeOverValue === '' ? null : Math.round(Number(z.freeOverValue) * 100),
-      rates: z.rates.map((r) => ({
-        label: r.label,
-        pricing:
-          r.mode === 'weight'
-            ? {
-                type: 'weight' as const,
-                bands: r.bands.map((b) => ({
-                  upToGrams: b.noMax ? null : Number(b.upToValue),
-                  amountCents: Math.round(Number(b.amountValue) * 100),
-                })),
-              }
-            : { type: 'flat' as const, amountCents: Math.round(Number(r.amountValue) * 100) },
-      })),
-    })),
-  });
 }
 
 const documentErrors = errorsFor(errors).filter((e) => e.field === 'document' || e.field === 'packageWeight');
@@ -228,7 +205,7 @@ const label = (path: string) => `text-xs uppercase tracking-widest text-gray-500
     <div>
       <h1 class="font-serif text-3xl tracking-tight">Shipping</h1>
       <p class="mt-2 text-sm text-gray-500">
-        Zones, rates, and free-shipping thresholds. Amounts are in {currency.toUpperCase()};
+        Delivery zones, rates, and free-shipping policies. Amounts are in {currency.toUpperCase()};
         weights are entered in <strong>{unit}</strong> and stored in grams — change the unit in{' '}
         <a href="/admin/settings" class="underline hover:text-brand">Settings</a>.
       </p>
@@ -328,7 +305,7 @@ const label = (path: string) => `text-xs uppercase tracking-widest text-gray-500
 
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
           <label class="block">
-            <span class={label('')}>Destinations</span>
+            <span class={label('')}>Countries</span>
             <select
               name={`zone[${zone.token}][countries][]`}
               multiple
@@ -350,17 +327,55 @@ const label = (path: string) => `text-xs uppercase tracking-widest text-gray-500
             ))}
           </label>
           <label class="block">
-            <span class={label('')}>Free shipping over ({currency.toUpperCase()})</span>
-            <input
-              type="text"
-              name={`zone[${zone.token}][free_over]`}
-              value={zone.freeOverValue}
-              inputmode="decimal"
+            <span class={label('')}>Regions or states</span>
+            <textarea
+              name={`zone[${zone.token}][regions]`}
+              rows="4"
+              maxlength={SHIPPING_LIMITS.regionsPerZone * (SHIPPING_LIMITS.regionName + 1)}
+              placeholder="Greater Accra"
               class="mt-1 w-full rounded border border-line px-2 py-1 text-sm"
-            />
-            <span class="mt-1 block text-xs text-gray-500">Blank disables it.</span>
+            >{zone.regionsValue}</textarea>
+            <span class="mt-1 block text-xs text-gray-500">
+              Select one country for regional rates and enter one region per line. Leave blank for a country-wide zone.
+            </span>
           </label>
         </div>
+
+        <fieldset class="mt-4 rounded border border-line px-3 pb-3">
+          <legend class="px-1 text-sm font-medium">Free shipping policy</legend>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="block">
+              <span class={label('')}>Minimum order ({currency.toUpperCase()})</span>
+              <input
+                type="text"
+                name={`zone[${zone.token}][free_over]`}
+                value={zone.freeOverValue}
+                inputmode="decimal"
+                class="mt-1 w-full rounded border border-line px-2 py-1 text-sm"
+              />
+              <span class="mt-1 block text-xs text-gray-500">Blank disables free shipping. Enter 0 for no minimum.</span>
+            </label>
+            <label class="block">
+              <span class={label('')}>Maximum packed weight ({unit})</span>
+              <input
+                type="text"
+                name={`zone[${zone.token}][free_max_weight]`}
+                value={zone.freeMaxWeightValue}
+                inputmode="decimal"
+                class="mt-1 w-full rounded border border-line px-2 py-1 text-sm"
+              />
+              <span class="mt-1 block text-xs text-gray-500">Optional. Includes packaging.</span>
+            </label>
+          </div>
+          <label class="mt-3 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              name={`zone[${zone.token}][free_prepaid_only]`}
+              checked={zone.freePrepaidOnly}
+            />
+            Prepaid orders only
+          </label>
+        </fieldset>
 
         <div class="mt-5 space-y-4">
           {zone.rates.map((rate, rateIndex) => (
@@ -504,8 +519,7 @@ const label = (path: string) => `text-xs uppercase tracking-widest text-gray-500
         + Add zone
       </button>
       <p class="text-xs text-gray-500">
-        Stripe shows the rates for the country chosen in the cart; the final address is confirmed
-        on its hosted page. Other rails collect the address before payment.
+        Checkout prices shipping against the address entered before payment.
       </p>
     </div>
   </form>

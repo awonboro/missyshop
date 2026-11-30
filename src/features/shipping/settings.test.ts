@@ -108,6 +108,27 @@ describe('parseRuntimeShippingConfig', () => {
       expect(parsed.config.packageWeightGrams).toBe(0);
     }
   });
+  it('preserves regional policies in schema 4 and rejects them in older documents', () => {
+    const zone = {
+      ...doc().zones[0]!,
+      countries: ['GH'],
+      regions: ['Greater Accra'],
+      freeOverCents: 0,
+      freeShippingPolicy: { maxWeightGrams: 2000, prepaidOnly: true },
+    };
+    const document = doc({ zones: [zone] });
+    expect(parseRuntimeShippingConfig(JSON.stringify(document))).toEqual({ status: 'valid', config: document });
+    expect(parseRuntimeShippingConfig(JSON.stringify({ ...document, schema: 3 })).status).toBe('invalid');
+  });
+  it('rejects normalized duplicate regions while allowing a country-wide fallback', () => {
+    const national = { ...doc().zones[0]!, countries: ['GH'], name: 'Ghana' };
+    const greaterAccra = { ...national, name: 'Accra', regions: ['Greater Accra'] };
+    expect(validateShippingDocument(doc({ zones: [national, greaterAccra] }))).toEqual([]);
+    const duplicate = { ...greaterAccra, name: 'Duplicate Accra', regions: ['greater  ACCRA'] };
+    expect(validateShippingDocument(doc({ zones: [greaterAccra, duplicate] }))).toEqual([
+      expect.objectContaining({ zoneIndex: 1, field: 'regions' }),
+    ]);
+  });
 });
 
 describe('effectiveShippingConfig', () => {
@@ -479,6 +500,32 @@ describe('parseShippingForm', () => {
     const form = submitted().set('zone[z_ghost][name]', 'Nowhere');
     const { document } = parseShippingForm(form, { currency: 'usd', unit: 'g' });
     expect(document.zones.map((z) => z.name)).toEqual(['United States', 'Rest of world']);
+  });
+  it('round-trips regional destinations and a prepaid free-shipping policy', () => {
+    const form = new TestForm()
+      .set('enabled', '1')
+      .set('revision', '1')
+      .set('zone_order', 'accra')
+      .set('zone[accra][name]', 'Accra')
+      .set('zone[accra][countries][]', 'gh')
+      .set('zone[accra][regions]', 'Greater Accra\r\n')
+      .set('zone[accra][free_over]', '0')
+      .set('zone[accra][free_max_weight]', '2.5')
+      .set('zone[accra][free_prepaid_only]', '1')
+      .set('zone[accra][rate_order]', 'flat')
+      .set('zone[accra][rate][flat][label]', 'Accra delivery')
+      .set('zone[accra][rate][flat][amount]', '25.00');
+    const { document, errors } = parseShippingForm(form, { currency: 'ghs', unit: 'kg' });
+    expect(errors).toEqual([]);
+    expect(document.zones[0]).toMatchObject({
+      countries: ['GH'], regions: ['Greater Accra'], freeOverCents: 0,
+      freeShippingPolicy: { maxWeightGrams: 2500, prepaidOnly: true },
+      rates: [{ label: 'Accra delivery', pricing: { type: 'flat', amountCents: 2500 } }],
+    });
+    const rendered = documentToForm(doc(document), 'ghs', 'kg', formatWeightValue);
+    expect(rendered.zones[0]).toMatchObject({
+      regionsValue: 'Greater Accra', freeOverValue: '0', freeMaxWeightValue: '2.5', freePrepaidOnly: true,
+    });
   });
   it('parses a pickup rate from the editor', () => {
     const form = new TestForm()

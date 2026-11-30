@@ -348,6 +348,41 @@ describe('free shipping eligibility', () => {
   it('still synthesizes for a legacy threshold-only flat zone with no rates', () => {
     expect(labels(withFree([]), 9999, 'US', null)).toEqual([FREE_SHIPPING_LABEL]);
   });
+
+  it('checks subtotal, packed weight and payment timing together', () => {
+    const config = withFree([{ label: 'Courier delivery', amountCents: 2500 }]);
+    config.packageWeightGrams = 100;
+    config.zones[0]!.freeShippingPolicy = { maxWeightGrams: 1000, prepaidOnly: true };
+    const input = { subtotalCents: 5000, country: 'US', itemWeightGrams: 900, paymentTiming: 'prepaid' } as const;
+    const prices = (override: Partial<Parameters<typeof quoteShipping>[1]> = {}) =>
+      quoteShipping(config, { ...input, ...override }).options.map((option) => option.amountCents);
+
+    expect(prices()).toEqual([0, 2500]);
+    expect(prices({ subtotalCents: 4999 })).toEqual([2500]);
+    expect(prices({ itemWeightGrams: 901 })).toEqual([2500]);
+    expect(prices({ itemWeightGrams: null })).toEqual([2500]);
+    expect(prices({ paymentTiming: 'on_delivery' })).toEqual([2500]);
+    expect(prices({ paymentTiming: undefined })).toEqual([2500]);
+  });
+});
+
+describe('regional zones', () => {
+  const regional = { countries: ['GH'], regions: ['Greater Accra'], rates: [{ label: 'Accra', amountCents: 2500 }], freeOverCents: null };
+  const national = { countries: ['GH'], rates: [{ label: 'Ghana', amountCents: 4000 }], freeOverCents: null };
+  const catchAll = { countries: ['*'], rates: [{ label: 'International', amountCents: 10000 }], freeOverCents: null };
+
+  it('prices the submitted region ahead of the country-wide rate', () => {
+    const config = { enabled: true, zones: [national, regional, catchAll] };
+    const input = { country: 'GH', itemWeightGrams: null, subtotalCents: 5000 };
+    expect(quoteShipping(config, { ...input, region: ' greater   ACCRA ' }).options[0]?.amountCents).toBe(2500);
+    expect(quoteShipping(config, { ...input, region: 'Ashanti' }).options[0]?.amountCents).toBe(4000);
+    expect(quoteShipping(config, input).options).toEqual([]);
+  });
+
+  it('keeps unserved regions outside a catch-all when the country is explicitly zoned', () => {
+    expect(shippingZoneFor('GH', [regional, catchAll], 'Ashanti')).toBeNull();
+    expect(shippingZoneFor('NG', [regional, catchAll], 'Lagos')).toBe(catchAll);
+  });
 });
 
 describe('band coverage (property)', () => {

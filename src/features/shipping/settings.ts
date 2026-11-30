@@ -14,24 +14,28 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import {
   FREE_SHIPPING_LABEL,
+  normalizeRate,
+  type FreeShippingPolicy,
   type RatePricing,
   type ShippingConfig,
   type WeightBand,
 } from './calculator.ts';
 import { CATCH_ALL, countryName, isCountryCode } from './countries.ts';
-import { toGrams, type WeightUnit } from './weight.ts';
+import { normalizeRegion } from './regions.ts';
+import { formatWeightValue, toGrams, type WeightUnit } from './weight.ts';
 import { toMinorUnits } from '../../money.ts';
 
 export const SHIPPING_CONFIG_KEY = 'shipping_config';
 
-/** 1 = flat rates only. 2 adds pricing modes and the package-weight allowance.
- *  3 adds the pickup pricing mode. Bumped so a rollback fails CLOSED on a
- *  document it cannot fully understand instead of silently dropping rates. */
-export const SHIPPING_SCHEMA_VERSION = 3;
+/** 1 = flat rates. 2 adds weight pricing. 3 adds pickup. 4 adds regional
+ *  destinations and free-shipping constraints. Older readers fail closed. */
+export const SHIPPING_SCHEMA_VERSION = 4;
 
 export const SHIPPING_LIMITS = {
   zones: 20,
   countriesPerZone: 100,
+  regionsPerZone: 30,
+  regionName: 80,
   /** Stripe Checkout accepts at most five shipping options; hold every rail to the
    *  same ceiling so quotes cannot differ by rail. Free shipping counts. */
   resolvedOptionsPerZone: 5,
@@ -50,8 +54,10 @@ export interface RuntimeShippingRate {
 export interface RuntimeShippingZone {
   name: string;
   countries: string[];
+  regions?: string[];
   rates: RuntimeShippingRate[];
   freeOverCents: number | null;
+  freeShippingPolicy?: FreeShippingPolicy;
 }
 
 export interface RuntimeShippingConfig {
@@ -81,9 +87,11 @@ export interface ShippingValidationError {
     | 'packageWeight'
     | 'name'
     | 'countries'
+    | 'regions'
     | 'label'
     | 'amount'
     | 'freeOver'
+    | 'freeMaxWeight'
     | 'bands'
     | 'upTo';
   message: string;
@@ -184,6 +192,7 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
 
   const names = new Set<string>();
   const countries = new Set<string>();
+  const regionalDestinations = new Set<string>();
   let catchAllIndex = -1;
 
   doc.zones.forEach((zone, zoneIndex) => {
@@ -203,6 +212,7 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
     }
 
     const zoneCountries = Array.isArray(zone?.countries) ? zone.countries : [];
+    const regions = Array.isArray(zone?.regions) ? zone.regions : [];
     if (zoneCountries.length === 0) {
       errors.push({ zoneIndex, field: 'countries', message: 'Choose at least one destination.' });
     }
@@ -214,6 +224,30 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
       });
     }
     const hasCatchAll = zoneCountries.includes(CATCH_ALL);
+    if (zone?.regions !== undefined && !Array.isArray(zone.regions)) {
+      errors.push({ zoneIndex, field: 'regions', message: 'Enter a list of region names.' });
+    }
+    if (regions.length > 0 && (zoneCountries.length !== 1 || hasCatchAll)) {
+      errors.push({ zoneIndex, field: 'regions', message: 'Select one country for a regional zone.' });
+    }
+    if (regions.length > SHIPPING_LIMITS.regionsPerZone) {
+      errors.push({
+        zoneIndex,
+        field: 'regions',
+        message: `At most ${SHIPPING_LIMITS.regionsPerZone} regions per zone.`,
+      });
+    }
+    for (const region of regions) {
+      if (typeof region !== 'string' || !normalizeRegion(region) || region.length > SHIPPING_LIMITS.regionName) {
+        errors.push({ zoneIndex, field: 'regions', message: 'Enter a region name of 80 characters or fewer.' });
+        continue;
+      }
+      const area = `${zoneCountries[0]?.toUpperCase()}:${normalizeRegion(region)}`;
+      if (regionalDestinations.has(area)) {
+        errors.push({ zoneIndex, field: 'regions', message: `${region} is already listed for this country.` });
+      }
+      regionalDestinations.add(area);
+    }
     if (hasCatchAll) {
       if (zoneCountries.length > 1) {
         errors.push({
@@ -238,6 +272,7 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
         continue;
       }
       const cc = code.toUpperCase();
+      if (regions.length > 0) continue;
       if (countries.has(cc)) {
         errors.push({
           zoneIndex,
@@ -253,8 +288,27 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
       errors.push({ zoneIndex, field: 'document', message: 'Add at least one shipping rate.' });
     }
     const freeOver = zone?.freeOverCents;
-    if (freeOver != null && (!isAmount(freeOver) || freeOver <= 0)) {
-      errors.push({ zoneIndex, field: 'freeOver', message: 'Enter an amount above zero.' });
+    if (freeOver != null && (!isAmount(freeOver) || (doc.schema < 4 && freeOver === 0))) {
+      errors.push({ zoneIndex, field: 'freeOver', message: 'Enter a valid minimum order amount.' });
+    }
+    const policy = zone?.freeShippingPolicy;
+    if (doc.schema >= 4 && freeOver != null && rates.length > 0 &&
+      rates.every((rate) => rate?.pricing?.type === 'pickup')) {
+      errors.push({ zoneIndex, field: 'freeOver', message: 'Add a delivery rate before offering free shipping.' });
+    }
+    if (policy !== undefined) {
+      if (typeof policy !== 'object' || policy === null || Array.isArray(policy) ||
+        (policy.prepaidOnly !== undefined && typeof policy.prepaidOnly !== 'boolean')) {
+        errors.push({ zoneIndex, field: 'freeOver', message: 'The free-shipping policy is invalid.' });
+      } else {
+        if (policy.maxWeightGrams !== undefined &&
+          (!Number.isSafeInteger(policy.maxWeightGrams) || policy.maxWeightGrams <= 0)) {
+          errors.push({ zoneIndex, field: 'freeMaxWeight', message: 'Enter a maximum weight above zero.' });
+        }
+        if (freeOver == null) {
+          errors.push({ zoneIndex, field: 'freeOver', message: 'Enter a minimum order amount to activate this policy.' });
+        }
+      }
     }
     const resolved = rates.length + (freeOver != null ? 1 : 0);
     if (resolved > SHIPPING_LIMITS.resolvedOptionsPerZone) {
@@ -342,7 +396,8 @@ export function parseRuntimeShippingConfig(
   }
 
   const doc = value as Partial<RuntimeShippingConfig>;
-  if (typeof doc.schema !== 'number' || doc.schema < 1 || doc.schema > SHIPPING_SCHEMA_VERSION) {
+  if (typeof doc.schema !== 'number' || !Number.isInteger(doc.schema) ||
+    doc.schema < 1 || doc.schema > SHIPPING_SCHEMA_VERSION) {
     return {
       status: 'invalid',
       raw,
@@ -351,6 +406,10 @@ export function parseRuntimeShippingConfig(
   }
   if (!Number.isSafeInteger(doc.revision) || (doc.revision as number) < 0) {
     return { status: 'invalid', raw, error: 'The shipping configuration has no valid revision.' };
+  }
+  if (doc.schema < 4 && Array.isArray(doc.zones) &&
+    doc.zones.some((zone) => zone?.regions !== undefined || zone?.freeShippingPolicy !== undefined)) {
+    return { status: 'invalid', raw, error: 'Regional and free-shipping policies require schema 4.' };
   }
 
   // Coercion is a SCHEMA 1 MIGRATION, not a parser. Applying it to a schema 2
@@ -400,6 +459,7 @@ export function parseRuntimeShippingConfig(
     zones: (Array.isArray(doc.zones) ? doc.zones : []).map((zone) => ({
       name: typeof zone?.name === 'string' ? zone.name : '',
       countries: Array.isArray(zone?.countries) ? zone.countries.map(String) : [],
+      ...(zone?.regions !== undefined && { regions: zone.regions }),
       rates: (Array.isArray(zone?.rates) ? zone.rates : []).map((rate) => {
         const legacy = rate as unknown as { label?: string; amountCents?: number };
         return {
@@ -410,6 +470,7 @@ export function parseRuntimeShippingConfig(
         };
       }),
       freeOverCents: typeof zone?.freeOverCents === 'number' ? zone.freeOverCents : null,
+      ...(zone?.freeShippingPolicy !== undefined && { freeShippingPolicy: zone.freeShippingPolicy }),
     })),
   };
 
@@ -435,28 +496,23 @@ export interface EffectiveShipping {
   issue: ShippingConfigIssue | null;
 }
 
-/** Build-time config is authored in TypeScript with no save-time validation, so the
- *  same invariants are checked on read. Over-cap zones would otherwise fail only at
- *  Stripe session creation, after the shopper has committed to checking out. */
-export function validateBuildTimeShipping(cfg: ShippingConfig): string | null {
-  const asDocument: RuntimeShippingConfig = {
+export function buildTimeShippingDocument(cfg: ShippingConfig): RuntimeShippingConfig {
+  return {
     schema: SHIPPING_SCHEMA_VERSION,
     revision: 0,
     enabled: cfg.enabled,
     packageWeightGrams: cfg.packageWeightGrams ?? 0,
     zones: cfg.zones.map((zone, index) => ({
-      // Build-time zones have no names; supply one so name rules cannot fail a
-      // configuration the merchant has no way to edit from here.
-      name: zone.name ?? `Zone ${index + 1}`,
-      countries: zone.countries,
-      rates: zone.rates.map((rate) =>
-        'pricing' in rate
-          ? { label: rate.label, pricing: rate.pricing }
-          : { label: rate.label, pricing: { type: 'flat' as const, amountCents: rate.amountCents } },
-      ),
-      freeOverCents: zone.freeOverCents,
+      ...zone,
+      name: zone.name ?? legacyZoneName(zone.countries, index),
+      rates: zone.rates.map(normalizeRate),
     })),
   };
+}
+
+/** Check build-time config with the same rules used by Admin. */
+export function validateBuildTimeShipping(cfg: ShippingConfig): string | null {
+  const asDocument = buildTimeShippingDocument(cfg);
   // A disabled store with no zones is a legitimate resting state, not a fault.
   if (!asDocument.enabled && asDocument.zones.length === 0) return null;
   // Build-time zones have no names, and a THRESHOLD-ONLY zone (no rates but a
@@ -664,8 +720,11 @@ export interface ShippingFormZone {
   token: string;
   name: string;
   countries: string[];
+  regionsValue: string;
   rates: ShippingFormRate[];
   freeOverValue: string;
+  freeMaxWeightValue: string;
+  freePrepaidOnly: boolean;
 }
 
 export interface ShippingFormModel {
@@ -709,7 +768,11 @@ export function documentToForm(
       token: nextToken('z'),
       name: zone.name,
       countries: [...zone.countries],
+      regionsValue: zone.regions?.join('\n') ?? '',
       freeOverValue: zone.freeOverCents == null ? '' : amountToValue(zone.freeOverCents, currency),
+      freeMaxWeightValue: zone.freeShippingPolicy?.maxWeightGrams == null
+        ? '' : formatGrams(zone.freeShippingPolicy.maxWeightGrams, unit),
+      freePrepaidOnly: zone.freeShippingPolicy?.prepaidOnly ?? false,
       rates: zone.rates.map((rate) => ({
         token: nextToken('r'),
         label: rate.label,
@@ -742,38 +805,10 @@ export function migrationCandidate(
   buildTime: ShippingConfig,
   legacyEnabled: boolean | null,
   currency: string,
+  unit: WeightUnit = 'g',
 ): ShippingFormModel {
-  return {
-    enabled: legacyEnabled ?? buildTime.enabled,
-    revision: 0,
-    packageWeightValue: '',
-    zones: buildTime.zones.map((zone, index) => ({
-      token: nextToken('z'),
-      name: zone.name ?? legacyZoneName(zone.countries, index),
-      countries: [...zone.countries],
-      freeOverValue: zone.freeOverCents == null ? '' : amountToValue(zone.freeOverCents, currency),
-      rates: zone.rates.map((rate) => ({
-        token: nextToken('r'),
-        label: rate.label,
-        mode: 'pricing' in rate ? rate.pricing.type : ('flat' as const),
-        amountValue:
-          'pricing' in rate
-            ? rate.pricing.type !== 'weight'
-              ? amountToValue(rate.pricing.amountCents, currency)
-              : ''
-            : amountToValue(rate.amountCents, currency),
-        bands:
-          'pricing' in rate && rate.pricing.type === 'weight'
-            ? rate.pricing.bands.map((band) => ({
-                token: nextToken('b'),
-                upToValue: band.upToGrams == null ? '' : String(band.upToGrams),
-                noMax: band.upToGrams == null,
-                amountValue: amountToValue(band.amountCents, currency),
-              }))
-            : [],
-      })),
-    })),
-  };
+  const document = buildTimeShippingDocument({ ...buildTime, enabled: legacyEnabled ?? buildTime.enabled });
+  return documentToForm(document, currency, unit, formatWeightValue);
 }
 
 /** Deterministic name for a legacy zone: the country for a single-country zone,
@@ -839,14 +874,28 @@ export function parseShippingForm(
       .filter(Boolean)
       .slice(0, SHIPPING_LIMITS.countriesPerZone);
 
+    const regionsValue = str(form, `${prefix}[regions]`);
+    const regions = regionsValue.split(/\r?\n/).map((region) => region.trim()).filter(Boolean);
     const freeOverValue = str(form, `${prefix}[free_over]`);
+    const freeMaxWeightValue = str(form, `${prefix}[free_max_weight]`);
+    const freePrepaidOnly = form.get(`${prefix}[free_prepaid_only]`) != null;
     let freeOverCents: number | null = null;
     if (freeOverValue !== '') {
       const major = Number(freeOverValue);
       if (!Number.isFinite(major) || major < 0) {
-        errors.push({ zoneIndex, field: 'freeOver', message: 'Enter an amount above zero.' });
+        errors.push({ zoneIndex, field: 'freeOver', message: 'Enter a valid minimum order amount.' });
       } else {
         freeOverCents = toMinorUnits(major, currency);
+      }
+    }
+    const freeShippingPolicy: FreeShippingPolicy = {};
+    if (freePrepaidOnly) freeShippingPolicy.prepaidOnly = true;
+    if (freeMaxWeightValue !== '') {
+      const parsed = toGrams(freeMaxWeightValue, unit);
+      if (parsed.status === 'ok') {
+        freeShippingPolicy.maxWeightGrams = parsed.grams;
+      } else if (parsed.status === 'error') {
+        errors.push({ zoneIndex, field: 'freeMaxWeight', message: weightErrorMessage(parsed.reason, unit) });
       }
     }
 
@@ -920,8 +969,15 @@ export function parseShippingForm(
       });
     });
 
-    zones.push({ token: zoneToken, name, countries, rates, freeOverValue });
-    documentZones.push({ name, countries, rates: documentRates, freeOverCents });
+    zones.push({ token: zoneToken, name, countries, regionsValue, rates, freeOverValue, freeMaxWeightValue, freePrepaidOnly });
+    documentZones.push({
+      name,
+      countries,
+      ...(regions.length > 0 && { regions }),
+      rates: documentRates,
+      freeOverCents,
+      ...((freePrepaidOnly || freeMaxWeightValue !== '') && { freeShippingPolicy }),
+    });
   });
 
   const document = {

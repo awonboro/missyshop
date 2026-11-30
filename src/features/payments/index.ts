@@ -130,8 +130,8 @@ export function deliveryPaymentEnabled(settings: StoreSettings): boolean {
 export function browserMethods(settings: StoreSettings, shipping?: ShippingConfig): PaymentMethod[] {
   const online = enabledMethods(settings);
   if (!shipping?.enabled || !deliveryPaymentEnabled(settings)) return online;
-  const hasDelivery = settings.payOnDeliveryRegions.some(({ country }) =>
-    shippingZoneFor(country, shipping.zones)?.rates.some((rate) => normalizeRate(rate).pricing.type !== 'pickup'),
+  const hasDelivery = settings.payOnDeliveryRegions.some(({ country, region }) =>
+    shippingZoneFor(country, shipping.zones, region)?.rates.some((rate) => normalizeRate(rate).pricing.type !== 'pickup'),
   );
   return hasDelivery ? [...online, 'pay_on_delivery'] : online;
 }

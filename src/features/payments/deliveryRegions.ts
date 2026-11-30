@@ -1,4 +1,5 @@
 import { isCountryCode } from '../shipping/countries';
+import { normalizeRegion } from '../shipping/regions.ts';
 
 export const DEFAULT_DELIVERY_REGIONS = 'GH:Greater Accra';
 
@@ -19,9 +20,6 @@ export function parseDeliveryRegions(value: string): DeliveryRegion[] | null {
   }
   return regions;
 }
-
-const normalizeRegion = (region: string) =>
-  region.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 
 export function canPayOnDelivery(
   regions: DeliveryRegion[],

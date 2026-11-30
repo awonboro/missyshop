@@ -27,7 +27,7 @@ import {
   DEMO_CHECKOUT_TTL_SECONDS,
 } from '../../features/payments';
 import { getStoreSettings } from '../../features/settings/db';
-import { createConfigRatesCalculator } from '../../features/shipping/calculator';
+import { createConfigRatesCalculator, requiresShippingRegion } from '../../features/shipping/calculator';
 import { shippingFor } from '../../features/shipping/effective';
 import { shipmentWeightFor } from '../../features/shipping/lines';
 import { getConfig } from '../../config';
@@ -507,16 +507,18 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   // Weight comes from the D1 rows resolved above; a request body never supplies it.
   const shipment = shipmentWeightFor(lines);
   const shippingOn = effectiveShipping.enabled && shipment.shippingRequired;
-  const quoteFor = (country: string) =>
+  const quoteFor = (country: string, region: string | null) =>
     shipCalc.quoteFor({
       subtotalCents,
       country,
+      region,
+      paymentTiming: 'prepaid',
       itemWeightGrams: shipment.itemWeightGrams,
       missingWeight: shipment.missingWeight,
     });
   /** 422 with a reason an agent can act on, from the same quote the browser uses. */
   const productByRowId = new Map(lines.map((l) => [l.product.id, l.product]));
-  const shippingProblem = (country: string, quote: ReturnType<typeof quoteFor>) => {
+  const shippingProblem = (country: string, region: string | null, quote: ReturnType<typeof quoteFor>) => {
     if (quote.omitted.some((o) => o.reason === 'missing_weight')) {
       console.error(
         JSON.stringify({
@@ -552,7 +554,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       );
     }
     return cjson(
-      { error: `This store does not ship to ${country.toUpperCase()}.`, reason: 'destination' },
+      { error: `This store does not ship to ${region ? `${region}, ` : ''}${country}.`, reason: 'destination' },
       422,
     );
   };
@@ -572,9 +574,12 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         400,
       );
     }
-    inAppQuote = quoteFor(shipTo.country);
+    if (!shipTo.state && requiresShippingRegion(shipTo.country, effectiveShipping.zones)) {
+      return cjson({ error: 'Provide a region or state in "ship_to.state".', reason: 'region_required' }, 422);
+    }
+    inAppQuote = quoteFor(shipTo.country, shipTo.state);
     const shipOptions = inAppQuote.options;
-    if (shipOptions.length === 0) return shippingProblem(shipTo.country, inAppQuote);
+    if (shipOptions.length === 0) return shippingProblem(shipTo.country, shipTo.state, inAppQuote);
     const wantLabel =
       typeof (body as { shipping_label?: unknown }).shipping_label === 'string'
         ? (body as { shipping_label: string }).shipping_label

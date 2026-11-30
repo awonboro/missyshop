@@ -12,7 +12,7 @@ import {
   deleteGuestAccessIfUnsettled,
 } from '../features/orders/guestAccess';
 import { lineUnitPriceCents } from '../features/cart/key';
-import { quoteShipping, allowedCountries, hasCatchAllZone } from '../features/shipping/calculator';
+import { quoteShipping, allowedCountries, hasCatchAllZone, requiresShippingRegion } from '../features/shipping/calculator';
 import { countryOptions, countryName, isCountryCode } from '../features/shipping/countries';
 import { shippingFor } from '../features/shipping/effective';
 import { shipmentWeightFor } from '../features/shipping/lines';
@@ -156,6 +156,11 @@ if (!browserMethods(settings, requiresShipping ? effectiveShipping : undefined).
   (!requiresShipping && rail !== 'paystack')) {
   return Astro.redirect('/cart', 303);
 }
+const regionSuggestions = [...new Set(
+  payOnDelivery
+    ? settings.payOnDeliveryRegions.map(({ region }) => region)
+    : effectiveShipping.zones.flatMap((zone) => zone.regions ?? []),
+)];
 const carry = productPublicId ?? '';
 const carryVariantId = buyNowVariantId ?? '';
 const carryExtraIds = buyNowExtraIds;
@@ -183,15 +188,19 @@ const RAIL_LABEL: Record<InAppRail, string> = {
  * see. The form only renders for demo in the error fallback (e.g. shipping
  * cannot be quoted). The real-money rails (Lightning/OpenNode) always type.
  */
+const demoCountry = (geoDefault || knownCountries[0] || 'US').toUpperCase();
+const demoRegion = effectiveShipping.zones.find((zone) =>
+  zone.regions?.length && zone.countries.includes(demoCountry),
+)?.regions?.[0] ?? '';
 const DEMO_ADDRESS = {
   email: 'demo@example.com',
   name: 'Demo Shopper',
   line1: '123 Example Street',
   line2: '',
   city: 'Springfield',
-  state: '',
+  state: demoRegion,
   postal: '12345',
-  country: (geoDefault || knownCountries[0] || 'US').toUpperCase(),
+  country: demoCountry,
 };
 const prefill = rail === 'demo' && !isPost ? DEMO_ADDRESS : null;
 const addr = {
@@ -216,13 +225,17 @@ if (submitted) {
   if (requiresShipping) {
     if (!addr.name || !addr.line1 || !addr.city) errors.push('Enter a name, street address, and city.');
     if (addr.country !== 'GH' && !addr.postal) errors.push('Postal code is required.');
-    if (payOnDelivery && !canPayOnDelivery(settings.payOnDeliveryRegions, addr.country, addr.state)) {
+    if (!addr.state && (payOnDelivery || requiresShippingRegion(addr.country, effectiveShipping.zones))) {
+      errors.push('Enter a region or state for this delivery address.');
+    } else if (payOnDelivery && !canPayOnDelivery(settings.payOnDeliveryRegions, addr.country, addr.state)) {
       errors.push('Pay on delivery is unavailable for this address. Choose another payment method or check your region.');
     }
     if (errors.length === 0) {
       const quote = quoteShipping(effectiveShipping, {
         subtotalCents,
         country: addr.country,
+        region: addr.state,
+        paymentTiming: payOnDelivery ? 'on_delivery' : 'prepaid',
         itemWeightGrams: shipment.itemWeightGrams,
         missingWeight: shipment.missingWeight,
       });
@@ -456,7 +469,19 @@ const hasErrors = errors.length > 0;
             </label>
             <label class="block text-sm">
               <span class="mb-1 block font-medium">Region / State</span>
-              <input type="text" name="state" value={addr.state} required={payOnDelivery} class="w-full rounded-md border border-line px-3 py-2" />
+              <input
+                type="text"
+                name="state"
+                value={addr.state}
+                required={payOnDelivery || (destinationChoices.length === 1 && requiresShippingRegion(addr.country, effectiveShipping.zones))}
+                list={regionSuggestions.length > 0 ? 'shipping-regions' : undefined}
+                class="w-full rounded-md border border-line px-3 py-2"
+              />
+              {regionSuggestions.length > 0 && (
+                <datalist id="shipping-regions">
+                  {regionSuggestions.map((region) => <option value={region} />)}
+                </datalist>
+              )}
             </label>
           </div>
           <div class="grid grid-cols-2 gap-3">
