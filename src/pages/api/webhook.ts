@@ -14,7 +14,7 @@ export const POST: APIRoute = async ({ request }) => {
   const payload = await request.text();
   const origin = new URL(request.url).origin;
   const settings = await getStoreSettings(env.DB);
-  const method = defaultMethod(settings);
+  const method = request.headers.has('stripe-signature') ? 'stripe' : defaultMethod(settings);
 
   let result;
   try {

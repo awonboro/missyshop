@@ -5,9 +5,8 @@ import { formatPrice } from '../config';
 import { readCart, resolveCart } from '../features/cart/cart';
 import { shippingFor } from '../features/shipping/effective';
 import { shipmentWeightFor } from '../features/shipping/lines';
-import { stripeDestination } from '../features/shipping/destination';
 import ProductImage from '../features/products/ProductImage.astro';
-import { enabledMethods, isMethodAvailable } from '../features/payments';
+import { browserMethods } from '../features/payments';
 import { catalogPath } from '../features/settings/home';
 
 // Cart switched off in Settings → browse-only catalog, no cart page.
@@ -19,36 +18,22 @@ if (!(Astro.locals.settings?.cartEnabled ?? true)) return Astro.redirect('/', 30
 // rail's keys makes its button appear automatically (no unconfigured "set this
 // up" buttons facing customers). The first method gets the primary styling.
 const settings = Astro.locals.settings;
-const methods = settings ? enabledMethods(settings) : [];
-const ready = (m: string) => m === "demo" || (!!settings && isMethodAvailable(m as never, settings));
-const firstReady = methods.find(ready);
-const methodRows = methods.map((m) => ({ m, ready: ready(m), primary: m === firstReady }));
-const METHOD: Record<string, { label: string; hint: string; setupHint: string }> = {
-  stripe: { label: 'Pay with card', hint: 'Visa, Mastercard, Apple Pay & more', setupHint: 'Set up card payments' },
-  lightning: { label: 'Pay with Lightning ⚡', hint: 'Instant — from any Lightning wallet', setupHint: 'Set up Lightning' },
-  opennode: { label: 'Pay with Bitcoin', hint: 'On-chain or Lightning (OpenNode)', setupHint: 'Set up OpenNode' },
-  demo: { label: 'Demo checkout', hint: 'Simulated — places a real test order, no charge', setupHint: '' },
+const METHOD: Record<string, { label: string; hint: string }> = {
+  paystack: { label: 'Pay with Paystack', hint: 'Card and mobile money' },
+  pay_on_delivery: { label: 'Pay on delivery', hint: 'Available for eligible delivery addresses' },
+  lightning: { label: 'Pay with Lightning ⚡', hint: 'Instant — from any Lightning wallet' },
+  opennode: { label: 'Pay with Bitcoin', hint: 'On-chain or Lightning (OpenNode)' },
+  demo: { label: 'Demo checkout', hint: 'Simulated — places a real test order, no charge' },
 };
 
 const cart = readCart(Astro.cookies);
 const { lines, subtotalCents } = await resolveCart(env.DB, cart);
 const error = Astro.url.searchParams.get('error');
 
-// Destination pre-selector for Stripe's hosted checkout: Stripe shows a static
-// rate list set before it knows the address, so let the shopper pick the country
-// here (defaulted to the first, editable) → Stripe gets that zone's rates. The
-// in-app rails collect the address on /checkout, so the selector appears exactly
-// when Stripe is offered at all — not only when it happens to be the default.
-// Effective configuration, not `cfg.shipping` — a saved Admin document owns both
-// the zones and the on/off switch. An all-digital cart never needs a destination,
-// so the selector is also gated on some line actually requiring shipping.
 const effectiveShipping = shippingFor(settings).config;
-const destination = stripeDestination(
-  settings,
-  effectiveShipping,
-  shipmentWeightFor(lines).shippingRequired,
-  Astro.request.headers.get('cf-ipcountry'),
-);
+const ships = effectiveShipping.enabled && shipmentWeightFor(lines).shippingRequired;
+const methods = settings ? browserMethods(settings, ships ? effectiveShipping : undefined) : [];
+const methodRows = methods.map((m, index) => ({ m, primary: index === 0 }));
 // The catalog is at / until the home page is pointed elsewhere.
 const shopHref = catalogPath(Astro.locals.settings?.homePage);
 ---
@@ -168,33 +153,7 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
             ) : (
             <form method="POST" action="/api/checkout" class="mt-4 space-y-2">
               <input type="hidden" name="source" value="cart" />
-              {destination.showSelect && (
-                <label class="mb-2 flex items-center justify-between gap-2 text-xs uppercase tracking-widest text-muted">
-                  Ship to
-                  <select
-                    name="country"
-                    class="rounded-md border border-line px-2 py-1.5 text-sm normal-case tracking-normal text-ink"
-                  >
-                    {destination.countries.map((c) => (
-                      <option value={c} selected={c === destination.defaultCountry}>
-                        {destination.label(c)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {/* One choice must STILL be submitted: with the field absent the
-                  server falls back to the raw first zone, which may be exactly the
-                  Stripe-unsupported country the filter removed. */}
-              {destination.hiddenOnly && (
-                <input type="hidden" name="country" value={destination.countries[0]} />
-              )}
-
-              {/* One control per offered method. Ready (configured/demo) → a submit
-                  whose name/value sends method=<rail>. Unconfigured real rails → a
-                  link to setup instructions (a dashed, muted "set this up" tile). */}
-              {methodRows.map(({ m, ready, primary }) =>
-                ready ? (
+              {methodRows.map(({ m, primary }) => (
                   <button
                     type="submit"
                     name="method"
@@ -215,19 +174,7 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
                       &rarr;
                     </span>
                   </button>
-                ) : (
-                  <a
-                    href={`/payment-setup?method=${m}`}
-                    class="flex w-full items-center justify-between gap-3 rounded-lg border border-dashed border-line px-5 py-3 text-left text-faint transition hover:border-brand hover:text-brand"
-                  >
-                    <span>
-                      <span class="block text-sm font-medium">{METHOD[m]?.label ?? m}</span>
-                      <span class="block text-xs">{METHOD[m]?.setupHint ?? 'Set up'}</span>
-                    </span>
-                    <span aria-hidden="true">&rarr;</span>
-                  </a>
-                ),
-              )}
+              ))}
             </form>
             )}
           </div>

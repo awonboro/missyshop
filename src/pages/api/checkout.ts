@@ -18,10 +18,10 @@ import { readCart, resolveCart } from '../../features/cart/cart';
 import {
   getPaymentProvider,
   enabledMethods,
-  defaultMethod,
+  browserMethods,
   isMethodAvailable,
   type PaymentMethod,
-  STRIPE_CHECKOUT_TTL_SECONDS,
+  PAYSTACK_CHECKOUT_TTL_SECONDS,
   OPENNODE_CHECKOUT_TTL_SECONDS,
   RESERVATION_EXPIRY_GRACE_SECONDS,
   DEMO_CHECKOUT_TTL_SECONDS,
@@ -30,7 +30,6 @@ import { getStoreSettings } from '../../features/settings/db';
 import { createConfigRatesCalculator } from '../../features/shipping/calculator';
 import { shippingFor } from '../../features/shipping/effective';
 import { shipmentWeightFor } from '../../features/shipping/lines';
-import { stripeAllowedCountries, stripeSessionDestination } from '../../features/payments/stripeCountries.ts';
 import { getConfig } from '../../config';
 import {
   reserveInventory,
@@ -66,7 +65,7 @@ function parseShipTo(raw: unknown): ShipTo | null {
   const city = s('city');
   const postal = s('postal');
   const country = s('country').toUpperCase();
-  if (!/.+@.+\..+/.test(email) || !name || !line1 || !city || !postal || country.length !== 2) {
+  if (!/.+@.+\..+/.test(email) || !name || !line1 || !city || (!postal && country !== 'GH') || country.length !== 2) {
     return null;
   }
   return { email, name, line1, line2: s('line2') || null, city, state: s('state') || null, postal, country };
@@ -77,15 +76,14 @@ const MAX_JSON_BYTES = 64 * 1024;
 
 function reservationTtlSeconds(method: PaymentMethod): number {
   if (method === 'demo') return DEMO_CHECKOUT_TTL_SECONDS;
+  if (method === 'paystack') return PAYSTACK_CHECKOUT_TTL_SECONDS;
   if (method === 'lightning') {
     return (
       getConfig().payments.lightning.invoiceExpiryMinutes * 60 +
       RESERVATION_EXPIRY_GRACE_SECONDS
     );
   }
-  const providerTtl =
-    method === 'opennode' ? OPENNODE_CHECKOUT_TTL_SECONDS : STRIPE_CHECKOUT_TTL_SECONDS;
-  return providerTtl + RESERVATION_EXPIRY_GRACE_SECONDS;
+  return OPENNODE_CHECKOUT_TTL_SECONDS + RESERVATION_EXPIRY_GRACE_SECONDS;
 }
 
 // Open CORS so browser-based agents/tools can POST cross-origin.
@@ -213,38 +211,27 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   if (
     requestedRaw &&
     requestedRaw !== 'demo' &&
-    (['stripe', 'lightning', 'opennode'] as string[]).includes(requestedRaw) &&
+    (['paystack', 'lightning', 'opennode'] as string[]).includes(requestedRaw) &&
     !isMethodAvailable(requested, settings)
   ) {
     return redirect(`/payment-setup?method=${encodeURIComponent(requestedRaw)}`, 303);
   }
-  const available = enabledMethods(settings);
+  const shipping = shippingFor(settings).config;
+  const shippingApplies = shipping.enabled && shipmentWeightFor(lines).shippingRequired;
+  const available = browserMethods(settings, shippingApplies ? shipping : undefined);
+  if (requested === 'pay_on_delivery' && !available.includes(requested)) {
+    return redirect('/cart?error=Pay+on+delivery+is+unavailable+for+this+checkout.', 303);
+  }
   // No method enabled → no checkout. Bounce back to the cart (which says so).
   if (available.length === 0) return redirect('/cart', 303);
   // Cart checkout passes an explicit method (the picker buttons). Express buy-now
   // passes none → use the store's default (available[0] — the default rail first).
-  const selected: PaymentMethod =
-    (available.includes(requested) ? requested : available[0]) ?? defaultMethod(settings);
+  const selected = available.includes(requested) ? requested : enabledMethods(settings)[0];
+  if (!selected) return redirect('/cart', 303);
 
   const cfg = getConfig();
 
-  // Lightning + shipping enabled: we must collect the address before we can total
-  // the order (zone-accurate shipping), so route to the own-checkout page. Carry the
-  // buy-now product + variant/extras so it prices the same line. Stripe & OpenNode
-  // collect/handle shipping on their own hosted page, so they continue below.
-  const effectiveShipping = shippingFor(settings).config;
-  // Digital-only baskets never collect an address or pay for delivery, whatever
-  // the store's shipping setting says.
-  const shipment = shipmentWeightFor(lines);
-  const shippingApplies = effectiveShipping.enabled && shipment.shippingRequired;
-
-  // Rails that cannot collect a destination on their own hosted page go through the
-  // in-app step first: Lightning has no hosted page, OpenNode's ignores addresses,
-  // and Demo has none. Without this, OpenNode charged no shipping at all and Demo
-  // billed whichever rate sorted first — both silently wrong once a merchant can
-  // edit rates. Stripe collects the address itself and continues below.
-  const IN_APP_SHIPPING_RAILS = ['lightning', 'opennode', 'demo'];
-  if (IN_APP_SHIPPING_RAILS.includes(selected) && shippingApplies) {
+  if (shippingApplies || selected === 'paystack') {
     const params = new URLSearchParams({ method: selected });
     if (productPublicId) {
       params.set('product_id', productPublicId);
@@ -262,99 +249,6 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   // Single store currency: charge every line in it (Stripe can't mix currencies
   // in one session). New products already default to this; legacy rows are coerced.
   const storeCurrency = cfg.currency;
-
-  // Shipping (when enabled): rates come from the shared zone calculator. Stripe
-  // Checkout shows a STATIC list (it collects the address itself, after this), so
-  // it gets the primary zone's options; zone-accurate per-address shipping is the
-  // own-checkout (Lightning) path's job — Stripe can't recompute mid-session.
-  const subtotalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
-  const shipCalc = createConfigRatesCalculator(effectiveShipping);
-  // The shopper pre-selects a destination on the cart (defaulted, editable), so
-  // Stripe gets that zone's rates instead of always the first zone's. Stripe still
-  // collects + confirms the full address on its page; this just sets which rates
-  // it shows. Falls back to the first zone's country (e.g. buy-now, no selector).
-  const countryField = form.get('country');
-  const selectedCountry = countryField == null ? null : String(countryField).trim().toUpperCase();
-  // Nullable on purpose: an invented fallback (say 'US' for a CU-only store)
-  // would fail later as "we don't ship to US" — true but useless. The absence of
-  // ANY Stripe-supported configured country is its own, configuration-level
-  // problem and gets named as such before quoting or reserving.
-  const stripeFallbackCountry =
-    stripeAllowedCountries(shipCalc.allowedCountries(), shipCalc.hasCatchAll())[0] ?? null;
-  // Absent → the supported fallback. PRESENT → taken as supplied, even when
-  // malformed: stripeSessionDestination rejects anything that is not a real
-  // alpha-2 code, so 'USA' becomes a refusal, not a silent quote for a
-  // destination the shopper never chose. (Empty string counts as absent — that
-  // is a selector that submitted nothing, not a chosen value.)
-  const shipCountry = selectedCountry ? selectedCountry : stripeFallbackCountry;
-  if (shippingApplies && shipCountry == null) {
-    return redirect(
-      `${errorPath}?error=${encodeURIComponent(
-        'The configured shipping destinations are not supported by card checkout. Please contact us to complete this order.',
-      )}`,
-      303,
-    );
-  }
-  const quote = shippingApplies && shipCountry != null
-    ? shipCalc.quoteFor({
-        subtotalCents,
-        country: shipCountry,
-        itemWeightGrams: shipment.itemWeightGrams,
-        missingWeight: shipment.missingWeight,
-      })
-    : null;
-  // No options for a REQUIRED shipment blocks the order — sending Stripe an empty
-  // option list (or an empty allowed_countries) is an API error, not "no shipping".
-  if (quote && quote.options.length === 0) {
-    const missing = quote.omitted.some((o) => o.reason === 'missing_weight');
-    if (missing) {
-      console.error(
-        JSON.stringify({
-          event: 'shipping_quote_blocked',
-          reason: 'missing_weight',
-          country: shipCountry,
-          products: quote.missingWeight.map(
-            (m) => lines.find((l) => l.product.id === m.productId)?.product.public_id ?? m.name,
-          ),
-        }),
-      );
-    }
-    return redirect(
-      `${errorPath}?error=${encodeURIComponent(
-        missing
-          ? "We can't calculate shipping for one of these items right now. Please contact us to complete this order."
-          : quote.omitted.some((o) => o.reason === 'overweight')
-            ? 'This order is too heavy for the available shipping services.'
-            : `Sorry, we don't ship to ${shipCountry} yet.`,
-      )}`,
-      303,
-    );
-  }
-  // The session collects an address ONLY for the country the rates were priced
-  // against. Any wider list lets the shopper keep a cheap zone's rate while
-  // entering an address in an expensive one; a crafted country in the POST is
-  // refused here, before inventory is reserved.
-  const sessionCountries =
-    quote && shipCountry
-      ? stripeSessionDestination(shipCountry, shipCalc.allowedCountries(), shipCalc.hasCatchAll())
-      : null;
-  if (quote && !sessionCountries) {
-    return redirect(
-      `${errorPath}?error=${encodeURIComponent(
-        `Sorry, card checkout can't ship to ${shipCountry}.`,
-      )}`,
-      303,
-    );
-  }
-  const shipping =
-    quote && sessionCountries
-      ? {
-          addressCountries: sessionCountries,
-          hasCatchAll: false,
-          options: quote.options,
-          shipmentWeightGrams: quote.shipmentWeightGrams,
-        }
-      : undefined;
 
   // Claim the order's public identity + guest credential BEFORE provider
   // handoff: the ord_ id ties reservation → pending payment → settled order,
@@ -394,9 +288,6 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
       // Returning from a hosted checkout does not make that session unpayable,
       // so inventory remains held until its verified expiry/failure webhook.
       cancelUrl,
-      shipping,
-      allowPromotionCodes: settings.discountsEnabled ?? cfg.discounts.enabled,
-      automaticTax: settings.taxEnabled ?? cfg.tax.enabled,
       orderItemsJson: JSON.stringify(
         lines.map((l) => ({ id: l.product.id, q: l.qty, n: l.name, p: l.unitPriceCents, v: l.variantId })),
       ),
@@ -476,12 +367,12 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   }
   const requested =
     typeof (body as { method?: unknown }).method === 'string'
-      ? ((body as { method: string }).method.trim() as PaymentMethod)
+      ? ((body as { method: string }).method.trim() as (typeof available)[number])
       : undefined;
   if (requested && !available.includes(requested)) {
     return cjson({ error: `Unsupported payment method "${requested}".`, available_methods: available }, 400);
   }
-  const method: PaymentMethod = requested ?? available[0] ?? defaultMethod(jsonSettings);
+  const method = requested ?? available[0]!;
 
   const cfg = getConfig();
   const effectiveShipping = shippingFor(jsonSettings).config;
@@ -613,8 +504,6 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   const storeCurrency = cfg.currency;
   const subtotalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
   const shipCalc = createConfigRatesCalculator(effectiveShipping);
-  const stripeFallbackCountry =
-    stripeAllowedCountries(shipCalc.allowedCountries(), shipCalc.hasCatchAll())[0] ?? null;
   // Weight comes from the D1 rows resolved above; a request body never supplies it.
   const shipment = shipmentWeightFor(lines);
   const shippingOn = effectiveShipping.enabled && shipment.shippingRequired;
@@ -667,71 +556,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       422,
     );
   };
-  // The static preflight prices the FIRST configured country, which only Stripe
-  // needs (its hosted page takes a fixed list before knowing the address). The
-  // in-app rails must be judged solely on the ship_to they submit — quoting the
-  // first zone here rejected orders that their own destination could serve.
-  // Agents may choose the destination the Stripe session is priced for; without
-  // one the first Stripe-supported configured country is used.
-  // Absent/undefined → the supported fallback. Present in ANY other form — a
-  // string of the wrong shape, a number, null — is a claim about the destination
-  // and must be judged, not silently replaced with a different country.
-  const shipCountryRaw = (body as { ship_country?: unknown }).ship_country;
-  if (shipCountryRaw !== undefined && typeof shipCountryRaw !== 'string') {
-    return cjson(
-      { error: '"ship_country" must be an ISO 3166-1 alpha-2 string.', reason: 'destination' },
-      422,
-    );
-  }
-  const stripeCountry =
-    shipCountryRaw === undefined ? stripeFallbackCountry : shipCountryRaw.trim().toUpperCase();
-  if (shippingOn && method === 'stripe' && stripeCountry == null) {
-    return cjson(
-      {
-        error:
-          'None of the configured shipping destinations are supported by Stripe checkout. Pass "ship_country" or use another payment method.',
-        reason: 'destination',
-      },
-      422,
-    );
-  }
-  const hostedQuote =
-    shippingOn && method === 'stripe' && stripeCountry != null ? quoteFor(stripeCountry) : null;
-  if (hostedQuote && hostedQuote.options.length === 0) {
-    return shippingProblem(stripeCountry ?? '', hostedQuote);
-  }
-  // Narrow the session to the quoted country (see the form path): a wider list
-  // would let the payer keep this zone's rate while shipping to another.
-  const sessionCountries =
-    hostedQuote && stripeCountry
-      ? stripeSessionDestination(stripeCountry, shipCalc.allowedCountries(), shipCalc.hasCatchAll())
-      : null;
-  if (hostedQuote && !sessionCountries) {
-    return cjson(
-      {
-        error: `Stripe checkout cannot collect an address in ${stripeCountry}.`,
-        reason: 'destination',
-      },
-      422,
-    );
-  }
-  const shipping =
-    hostedQuote && sessionCountries
-      ? {
-          addressCountries: sessionCountries,
-          hasCatchAll: false,
-          options: hostedQuote.options,
-          shipmentWeightGrams: hostedQuote.shipmentWeightGrams,
-        }
-      : undefined;
-
-  // The JSON API has no interactive step, so every rail that cannot collect an
-  // address on a hosted page takes it as `ship_to` here: the agent supplies the
-  // address, we price THAT country, and the chosen rate travels with the charge.
-  // Without this, OpenNode and Demo reached their adapters with an unselected list
-  // and charged nothing for shipping.
-  const IN_APP_JSON_RAILS = ['lightning', 'opennode', 'demo'];
-  const needsShipTo = shippingOn && IN_APP_JSON_RAILS.includes(method);
+  const needsShipTo = shippingOn;
   let shipTo: ReturnType<typeof parseShipTo> = null;
   let chosen: { label: string; amountCents: number; pickup?: boolean } | undefined;
   let inAppQuote: ReturnType<typeof quoteFor> | null = null;
@@ -764,6 +589,11 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         400,
       );
     }
+  }
+
+  const email = shipTo?.email ?? String((body as { email?: unknown }).email ?? '').trim();
+  if (method === 'paystack' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return cjson({ error: 'Paystack checkout requires a valid customer email.' }, 400);
   }
 
   if (method === 'lightning' && shippingOn && shipTo && chosen && inAppQuote) {
@@ -885,7 +715,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       })),
       successUrl: `${origin}/order/${accessToken}`,
       cancelUrl: `${origin}/`,
-      shipping: method === 'stripe' ? shipping : undefined,
+      email: email || undefined,
       ...(chosen &&
         shipTo && {
           selectedShipping: {
@@ -905,8 +735,6 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
             email: shipTo.email,
           },
         }),
-      allowPromotionCodes: jsonSettings.discountsEnabled ?? cfg.discounts.enabled,
-      automaticTax: jsonSettings.taxEnabled ?? cfg.tax.enabled,
       orderItemsJson: JSON.stringify(
         lines.map((l) => ({ id: l.product.id, q: l.qty, n: l.name, p: l.unitPriceCents, v: l.variantId })),
       ),
@@ -927,7 +755,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   // webhook → the order is recorded. Hosted providers expose checkout_url only.
   const ln = result.lightning;
   return cjson({
-    method, // the rail used: 'stripe' | 'lightning' | 'opennode'
+    method,
     available_methods: available, // what else this store offers
     flow: ln ? 'invoice' : 'redirect',
     checkout_url: result.url, // human fallback (QR page for Lightning, hosted page otherwise)
@@ -961,6 +789,6 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
     })),
     note: ln
       ? 'Pay the BOLT11 `lightning.invoice` from any Lightning wallet — no human needed; the order is recorded once settlement is confirmed. Or open checkout_url for the QR page.'
-      : 'Open checkout_url to complete payment. Shipping, tax, and discounts (if enabled) are applied on the hosted checkout page.',
+      : 'Open checkout_url to complete payment.',
   });
 }

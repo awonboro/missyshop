@@ -279,6 +279,7 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
             )
             .min(1),
           method: z.string().optional().describe('One of payment_methods; omit for the default'),
+          email: z.string().optional().describe('Customer email for a Paystack checkout without shipping'),
           discount_code: z.string().optional(),
           ship_to: z.record(z.string(), z.string()).optional().describe('Required for physical goods'),
         },

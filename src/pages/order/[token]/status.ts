@@ -8,6 +8,7 @@ import {
   getReservationStatusSnapshot,
 } from '../../../features/orders/reservations.ts';
 import { purgeStockProductCache } from '../../../features/cache/purge.ts';
+import { getDeliveryPayment } from '../../../features/orders/deliveryPayments.ts';
 
 export const prerender = false;
 
@@ -75,11 +76,15 @@ export const GET: APIRoute = async ({ params, request }) => {
       headers,
     });
   }
-  const status = reservation.status === 'expired' || reservation.status === 'failed' ? 'expired' : 'confirming';
+  const delivery = await getDeliveryPayment(env.DB, access.order_public_id);
+  const status = delivery ? 'awaiting_delivery_payment'
+    : reservation.status === 'expired' || reservation.status === 'failed' ? 'expired'
+    : 'confirming';
   return new Response(
     JSON.stringify({
       status,
       order_id: access.order_public_id,
+      ...(delivery && { total_cents: delivery.amount_total_cents, currency: delivery.currency.toUpperCase() }),
       items: reservation.items.map((item) => ({
         ...(item.publicId ? { item_public_id: item.publicId } : {}),
         name: item.name,

@@ -158,10 +158,8 @@ const currentLabel = nav.find((n) => n.key === active)?.label ?? 'Menu';
         {
           Astro.locals.settings && paymentsInDemoMode(Astro.locals.settings) && (
             <div class="mb-6 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <strong class="font-semibold">No real payment method configured.</strong> Only{' '}
-              <strong>Demo checkout</strong> can take orders right now — they're recorded and tagged{' '}
-              <code class="rounded bg-amber-100 px-1 text-xs">demo</code>. Shoppers see setup links
-              for Card &amp; Lightning until you add a key. Demo stays available alongside real rails.
+                <strong class="font-semibold">No online payment provider configured.</strong>{' '}
+                Add a provider in Payments. Demo checkout is available for testing.
             </div>
           )
         }

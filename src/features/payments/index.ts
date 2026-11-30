@@ -3,15 +3,19 @@ import type { PaymentProvider } from './provider';
 import type { StoreSettings } from '../settings/db';
 import { getStoreSettings } from '../settings/db';
 import { createStripeProvider } from './stripe';
+import { createPaystackProvider } from './paystack';
+import { createPayOnDeliveryProvider } from './payOnDelivery';
 import { createLightningProvider } from './lightning-provider';
 import { getLightningBackend } from './lightning';
 import { createOpenNodeProvider } from './opennode';
 import { createDemoProvider } from './demo';
 import { getSecret, vaultReady } from '../secrets/store';
+import { normalizeRate, shippingZoneFor, type ShippingConfig } from '../shipping/calculator';
 
 export type { PaymentProvider } from './provider';
 export {
   STRIPE_CHECKOUT_TTL_SECONDS,
+  PAYSTACK_CHECKOUT_TTL_SECONDS,
   OPENNODE_CHECKOUT_TTL_SECONDS,
   RESERVATION_EXPIRY_GRACE_SECONDS,
 } from './provider';
@@ -19,14 +23,16 @@ export { DEMO_CHECKOUT_TTL_SECONDS } from './demo';
 
 // 'demo' is a first-class method — a simulated checkout that's ALWAYS offered
 // (records a real, demo-tagged order). The real rails work only when configured.
-export type PaymentMethod = 'stripe' | 'lightning' | 'opennode' | 'demo';
-const ALL_METHODS: PaymentMethod[] = ['stripe', 'lightning', 'opennode'];
+export type PaymentMethod = 'stripe' | 'paystack' | 'pay_on_delivery' | 'lightning' | 'opennode' | 'demo';
+type OnlineMethod = StoreSettings['paymentProvider'];
+const ALL_METHODS: OnlineMethod[] = ['paystack', 'lightning', 'opennode'];
 // The buttons always presented at checkout. Each real rail works if configured,
 // else its button leads to setup instructions; demo always works.
-const OFFERED: PaymentMethod[] = ['stripe', 'lightning', 'demo'];
+const OFFERED: OnlineMethod[] = ['paystack', 'lightning', 'demo'];
 
 export function isPaymentMethod(value: string): value is PaymentMethod {
-  return value === 'stripe' || value === 'lightning' || value === 'opennode' || value === 'demo';
+  return value === 'stripe' || value === 'paystack' || value === 'pay_on_delivery' ||
+    value === 'lightning' || value === 'opennode' || value === 'demo';
 }
 
 /**
@@ -45,6 +51,10 @@ export function isMethodAvailable(
   switch (method) {
     case 'stripe':
       return has('stripe_secret_key') && has('stripe_webhook_secret');
+    case 'paystack':
+      return has('paystack_secret_key');
+    case 'pay_on_delivery':
+      return settings.payOnDeliveryRegions.length > 0;
     case 'opennode':
       return has('opennode_api_key');
     case 'lightning':
@@ -66,8 +76,8 @@ export function paymentsInDemoMode(settings: StoreSettings, vault = vaultReady()
   return !hasRealMethod(settings, vault);
 }
 
-/** The store's default rail (Settings → Payments; default 'stripe'). */
-export function defaultMethod(settings: StoreSettings): PaymentMethod {
+/** The store's default online rail (Settings → Payments). */
+export function defaultMethod(settings: StoreSettings): OnlineMethod {
   return settings.paymentProvider;
 }
 
@@ -81,13 +91,13 @@ export function defaultMethod(settings: StoreSettings): PaymentMethod {
 export function enabledMethods(
   settings: StoreSettings,
   vault = vaultReady(),
-): PaymentMethod[] {
+): OnlineMethod[] {
   const off = new Set(settings.disabledPaymentMethods);
   const def = defaultMethod(settings);
   const orderedReal =
     def === 'demo' ? ALL_METHODS : [def, ...ALL_METHODS.filter((m) => m !== def)];
   const real = orderedReal
-    .filter((m): m is Exclude<PaymentMethod, 'demo'> => m !== 'demo')
+    .filter((m) => m !== 'demo')
     .filter((m) => isMethodAvailable(m, settings, vault))
     .filter((m) => !off.has(m));
   if (off.has('demo')) return real;
@@ -109,7 +119,21 @@ export function offeredMethods(
   const extra = ALL_METHODS.filter(
     (m) => !OFFERED.includes(m) && isMethodAvailable(m, settings, vault),
   );
-  return (['stripe', 'lightning', ...extra, 'demo'] as PaymentMethod[]).filter((m) => !off.has(m));
+  return (['paystack', 'lightning', ...extra, 'demo'] as OnlineMethod[]).filter((m) => !off.has(m));
+}
+
+export function deliveryPaymentEnabled(settings: StoreSettings): boolean {
+  return isMethodAvailable('pay_on_delivery', settings, false) &&
+    !settings.disabledPaymentMethods.includes('pay_on_delivery');
+}
+
+export function browserMethods(settings: StoreSettings, shipping?: ShippingConfig): PaymentMethod[] {
+  const online = enabledMethods(settings);
+  if (!shipping?.enabled || !deliveryPaymentEnabled(settings)) return online;
+  const hasDelivery = settings.payOnDeliveryRegions.some(({ country }) =>
+    shippingZoneFor(country, shipping.zones)?.rates.some((rate) => normalizeRate(rate).pricing.type !== 'pickup'),
+  );
+  return hasDelivery ? [...online, 'pay_on_delivery'] : online;
 }
 
 /**
@@ -132,8 +156,16 @@ export async function getPaymentProvider(method?: PaymentMethod): Promise<Paymen
       if (!key) throw new Error('OpenNode is not configured.');
       return createOpenNodeProvider(env.DB, key, settings.opennodeApiUrl ?? undefined);
     }
-    case 'stripe':
-    default: {
+    case 'paystack': {
+      const key = await getSecret(env.DB, 'paystack_secret_key');
+      const signingSecret = await getSecret(env.DB, 'paystack_webhook_secret');
+      if (!key) throw new Error('Paystack is not configured.');
+      return createPaystackProvider(env.DB, key, signingSecret ?? undefined);
+    }
+    case 'pay_on_delivery':
+      if (!deliveryPaymentEnabled(settings)) throw new Error('Pay on delivery is disabled.');
+      return createPayOnDeliveryProvider(env.DB, settings.payOnDeliveryRegions);
+    case 'stripe': {
       const secretKey = await getSecret(env.DB, 'stripe_secret_key');
       const webhookSecret = await getSecret(env.DB, 'stripe_webhook_secret');
       if (!secretKey || !webhookSecret) throw new Error('Stripe is not fully configured.');

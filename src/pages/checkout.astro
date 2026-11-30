@@ -20,9 +20,14 @@ import { getLightningBackend } from '../features/payments/lightning';
 import { mintLightningOrder } from '../features/payments/lightning-provider';
 import {
   DEMO_CHECKOUT_TTL_SECONDS,
-  isMethodAvailable,
+  OPENNODE_CHECKOUT_TTL_SECONDS,
+  PAYSTACK_CHECKOUT_TTL_SECONDS,
+  RESERVATION_EXPIRY_GRACE_SECONDS,
+  browserMethods,
   getPaymentProvider,
 } from '../features/payments';
+import type { CreateCheckoutParams, ShippingOption } from '../features/payments/provider';
+import { canPayOnDelivery } from '../features/payments/deliveryRegions';
 import {
   reserveInventory,
   releaseInventoryReservation,
@@ -37,23 +42,21 @@ const fld = (name: string) => (form?.get(name) ?? '').toString().trim();
 
 /**
  * The in-app shipping checkout, shared by every rail that cannot collect a
- * destination on its own hosted page: Lightning has no hosted page at all,
- * OpenNode's ignores addresses, and Demo has none. Stripe skips this — it collects
- * the address itself, after the session is created.
+ * destination on its payment page. Digital Paystack checkouts collect email only.
  *
  * Gate on the chosen rail being AVAILABLE (configured), not on it being the
  * default, so the method picker can route here whatever the store's default is.
  * The rail arrives as a query param on the first hop and as a hidden field across
  * the address → shipping steps (the forms post to a bare /checkout).
  */
-const IN_APP_RAILS = ['lightning', 'opennode', 'demo'] as const;
+const IN_APP_RAILS = ['paystack', 'pay_on_delivery', 'lightning', 'opennode', 'demo'] as const;
 type InAppRail = (typeof IN_APP_RAILS)[number];
 const requestedRail = (fld('method') || Astro.url.searchParams.get('method') || '').trim();
 const rail: InAppRail = (IN_APP_RAILS as readonly string[]).includes(requestedRail)
   ? (requestedRail as InAppRail)
   : 'lightning';
-if (!Astro.locals.settings || !isMethodAvailable(rail, Astro.locals.settings))
-  return Astro.redirect('/cart', 303);
+const settings = Astro.locals.settings;
+if (!settings) return Astro.redirect('/cart', 303);
 
 // Order lines: buy-now (product_id [+ variant/extras]) or the whole cart. All
 // selectors arrive as prefixed public IDs (prod_/var_/xtra_ — api/checkout.ts
@@ -126,7 +129,7 @@ if (lines.length === 0) return Astro.redirect('/cart', 303);
 
 const subtotalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
 const currency = cfg.currency;
-const effectiveShipping = shippingFor(Astro.locals.settings).config;
+const effectiveShipping = shippingFor(settings).config;
 const knownCountries = allowedCountries(effectiveShipping);
 const shipsAnywhere = hasCatchAllZone(effectiveShipping);
 // Cloudflare's GeoIP country (the CF-IPCountry request header): the default
@@ -147,6 +150,12 @@ const destinationChoices = shipsAnywhere
 // Weight (and whether shipping applies at all) always comes from the current D1
 // rows resolved above — never from the posted form.
 const shipment = shipmentWeightFor(lines);
+const requiresShipping = effectiveShipping.enabled && shipment.shippingRequired;
+const payOnDelivery = rail === 'pay_on_delivery';
+if (!browserMethods(settings, requiresShipping ? effectiveShipping : undefined).includes(rail) ||
+  (!requiresShipping && rail !== 'paystack')) {
+  return Astro.redirect('/cart', 303);
+}
 const carry = productPublicId ?? '';
 const carryVariantId = buyNowVariantId ?? '';
 const carryExtraIds = buyNowExtraIds;
@@ -159,6 +168,8 @@ const editAddressHref = (() => {
   return `/checkout?${params}`;
 })();
 const RAIL_LABEL: Record<InAppRail, string> = {
+  paystack: 'Continue to Paystack',
+  pay_on_delivery: 'Place order and pay on delivery',
   lightning: 'Pay with Lightning',
   opennode: 'Pay with Bitcoin',
   demo: 'Place demo order',
@@ -194,175 +205,135 @@ const addr = {
   country: (fld('country') || prefill?.country || geoDefault || knownCountries[0] || 'US').toUpperCase(),
 };
 
-let stage: 'address' | 'shipping' = 'address';
-let options: { label: string; amountCents: number; pickup?: boolean }[] = [];
+let options: ShippingOption[] = [];
+let selectedShipping: CreateCheckoutParams['selectedShipping'];
 const errors: string[] = [];
 
-// Demo submits itself: the sample address on the first GET, no typing.
+// Demo uses a sample address and the first rate.
 const submitted = isPost || rail === 'demo';
 if (submitted) {
-  if (!/.+@.+\..+/.test(addr.email)) errors.push('A valid email is required.');
-  if (!addr.name) errors.push('Name is required.');
-  if (!addr.line1) errors.push('Address is required.');
-  if (!addr.city) errors.push('City is required.');
-  if (!addr.postal) errors.push('Postal code is required.');
-  if (addr.country.length !== 2) errors.push('Use a 2-letter country code (e.g. US).');
-
-  if (errors.length === 0) {
-    const quote = quoteShipping(effectiveShipping, {
-      subtotalCents,
-      country: addr.country,
-      itemWeightGrams: shipment.itemWeightGrams,
-      missingWeight: shipment.missingWeight,
-    });
-    options = quote.options;
-    if (options.length === 0) {
-      // Distinguish "we don't ship there" from "we can't price this basket", so the
-      // shopper is told something they can act on.
-      const missing = quote.omitted.some((o) => o.reason === 'missing_weight');
-      const overweight = quote.omitted.some((o) => o.reason === 'overweight');
-      if (missing) {
-        console.error(
-          JSON.stringify({
-            event: 'shipping_quote_blocked',
-            reason: 'missing_weight',
-            country: addr.country.toUpperCase(),
-            products: quote.missingWeight.map(
-              (m) => lines.find((l) => l.product.id === m.productId)?.product.public_id ?? m.name,
-            ),
-          }),
-        );
-        errors.push(
-          `We can't calculate shipping for ${quote.missingWeight.map((m) => m.name).join(', ')} right now. Please contact us to complete this order.`,
-        );
-      } else if (overweight) {
-        errors.push('This order is too heavy for the available shipping services.');
-      } else {
-        errors.push(`Sorry, we don't ship to ${addr.country} yet.`);
-      }
-    } else {
-      stage = 'shipping';
-      // Demo auto-picks the first rate — the rate step is also skipped.
-      const chosenLabel = fld('shipping_label') || (rail === 'demo' ? (options[0]?.label ?? '') : '');
-      if (chosenLabel) {
-        const chosen = options.find((o) => o.label === chosenLabel);
-        if (!chosen) {
-          errors.push('Please choose a shipping option.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr.email)) errors.push('A valid email is required.');
+  if (requiresShipping) {
+    if (!addr.name || !addr.line1 || !addr.city) errors.push('Enter a name, street address, and city.');
+    if (addr.country !== 'GH' && !addr.postal) errors.push('Postal code is required.');
+    if (payOnDelivery && !canPayOnDelivery(settings.payOnDeliveryRegions, addr.country, addr.state)) {
+      errors.push('Pay on delivery is unavailable for this address. Choose another payment method or check your region.');
+    }
+    if (errors.length === 0) {
+      const quote = quoteShipping(effectiveShipping, {
+        subtotalCents,
+        country: addr.country,
+        itemWeightGrams: shipment.itemWeightGrams,
+        missingWeight: shipment.missingWeight,
+      });
+      options = quote.options.filter((option) => !payOnDelivery || !option.pickup);
+      if (options.length === 0) {
+        if (quote.omitted.some((option) => option.reason === 'missing_weight')) {
+          const names = quote.missingWeight.map((item) => item.name).join(', ');
+          errors.push(`We can't calculate shipping for ${names}. Please contact the store.`);
+        } else if (quote.omitted.some((option) => option.reason === 'overweight')) {
+          errors.push('This order is too heavy for the available shipping services.');
         } else {
-          // Finalize: mint the invoice for subtotal + the chosen shipping.
-          // Claim the order's public identity + guest credential BEFORE the
-          // provider handoff: the ord_ id ties reservation → pending payment →
-          // settled order, and the access token is the only thing guest URLs
-          // carry. Reservations keep using the ord_ public id.
-          const { publicId, accessToken } = await claimOrderIdentity(env.DB);
-          const reservedItems = reservationItems(lines);
-          const reservationTtl =
-            rail === 'demo'
-              ? DEMO_CHECKOUT_TTL_SECONDS
-              : cfg.payments.lightning.invoiceExpiryMinutes * 60 + 5 * 60;
-          const reserved = await reserveInventory(
-            env.DB,
-            publicId,
-            reservedItems,
-            reservationTtl,
-            rail,
-            purgeStockProductCache,
-          );
-          if (!reserved) {
-            await deleteGuestAccessIfUnsettled(env.DB, publicId);
-            errors.push('Some inventory just sold out — please review your cart.');
-          } else {
-            const shippingAddress = {
+          errors.push('No delivery service is available for this address.');
+        }
+      } else {
+        const chosenLabel = fld('shipping_label') || (rail === 'demo' ? options[0]!.label : '');
+        const chosen = options.find((option) => option.label === chosenLabel);
+        if (chosenLabel && !chosen) errors.push('Please choose an available shipping option.');
+        if (chosen) {
+          selectedShipping = {
+            label: chosen.label,
+            amountCents: chosen.amountCents,
+            weightGrams: quote.shipmentWeightGrams,
+            deliveryMethod: chosen.pickup ? 'pickup' : 'shipping',
+            email: addr.email,
+            address: {
               name: addr.name,
               line1: addr.line1,
               line2: addr.line2 || null,
               city: addr.city,
               state: addr.state || null,
-              postal: addr.postal,
+              postal: addr.postal || null,
               country: addr.country,
-            };
-            const itemsJson = JSON.stringify(
-              lines.map((l) => ({ id: l.product.id, v: l.variantId, q: l.qty, n: l.name, p: l.unitPriceCents })),
-            );
-            try {
-              // OpenNode and Demo reach their adapters with the rate ALREADY chosen,
-              // so they charge and snapshot the merchant's real configuration
-              // instead of ignoring shipping or guessing at the first option.
-              if (rail !== 'lightning') {
-                const provider = await getPaymentProvider(rail);
-                const result = await provider.createCheckout({
-                  lineItems: lines.map((l) => ({
-                    name: l.name,
-                    amountCents: l.unitPriceCents,
-                    currency,
-                    quantity: l.qty,
-                  })),
-                  successUrl: `${Astro.url.origin}/order/${accessToken}`,
-                  cancelUrl: `${Astro.url.origin}/cart`,
-                  orderItemsJson: itemsJson,
-                  // Provider metadata NEVER carries the access token.
-                  metadata: { public_id: publicId, reservation_id: publicId },
-                  accessToken,
-                  selectedShipping: {
-                    label: chosen.label,
-                    amountCents: chosen.amountCents,
-                    weightGrams: quote.shipmentWeightGrams,
-                    deliveryMethod: chosen.pickup ? 'pickup' : 'shipping',
-                    address: shippingAddress,
-                    email: addr.email,
-                  },
-                });
-                return Astro.redirect(result.url, 303);
-              }
-              const minted = await mintLightningOrder(env.DB, await getLightningBackend(), {
-                origin: Astro.url.origin,
-                publicId,
-                accessToken,
-                currency,
-                subtotalCents,
-                shippingCents: chosen.amountCents,
-                shippingLabel: chosen.label,
-                shippingWeightGrams: quote.shipmentWeightGrams,
-                deliveryMethod: chosen.pickup ? 'pickup' : 'shipping',
-                itemsJson,
-                email: addr.email,
-                shippingAddress,
-                reservationId: publicId,
-              });
-              if (!minted.payUrl) throw new Error('Lightning backend did not return a payment URL.');
-              return Astro.redirect(minted.payUrl, 303);
-            } catch (error) {
-              // The Lightning node (e.g. LNbits) can be briefly unreachable. Free
-              // the whole claim — held stock AND the guest credential — and show
-              // a retryable message instead of a 500, so the shopper can try
-              // again or pick another method.
-              await releaseInventoryReservation(env.DB, publicId, purgeStockProductCache);
-              await deleteGuestAccessIfUnsettled(env.DB, publicId);
-              console.error(
-                JSON.stringify({
-                  event: rail === 'lightning' ? 'lightning_invoice_failed' : 'checkout_create_failed',
-                  rail,
-                  message: error instanceof Error ? error.message : String(error),
-                }),
-              );
-              errors.push(
-                rail === 'lightning'
-                  ? 'Lightning is temporarily unavailable. Please try again in a moment, or choose another payment method.'
-                  : 'That payment method is temporarily unavailable. Please try again in a moment, or choose another.',
-              );
-            }
-          }
+            },
+          };
         }
       }
     }
   }
 }
 
-const showShipping = stage === 'shipping';
+if (submitted && errors.length === 0 && (!requiresShipping || selectedShipping)) {
+  const { publicId, accessToken } = await claimOrderIdentity(env.DB);
+  const ttl = rail === 'demo' ? DEMO_CHECKOUT_TTL_SECONDS
+    : rail === 'paystack' ? PAYSTACK_CHECKOUT_TTL_SECONDS
+    : rail === 'opennode' ? OPENNODE_CHECKOUT_TTL_SECONDS + RESERVATION_EXPIRY_GRACE_SECONDS
+    : rail === 'lightning' ? cfg.payments.lightning.invoiceExpiryMinutes * 60 + RESERVATION_EXPIRY_GRACE_SECONDS
+    : 7 * 24 * 60 * 60;
+  const reserved = await reserveInventory(env.DB, publicId, reservationItems(lines), ttl, rail, purgeStockProductCache);
+  if (!reserved) {
+    await deleteGuestAccessIfUnsettled(env.DB, publicId);
+    errors.push('Some inventory just sold out. Please review your cart.');
+  } else {
+    const itemsJson = JSON.stringify(
+      lines.map((line) => ({ id: line.product.id, v: line.variantId, q: line.qty, n: line.name, p: line.unitPriceCents })),
+    );
+    try {
+      if (rail === 'lightning' && selectedShipping) {
+        const minted = await mintLightningOrder(env.DB, await getLightningBackend(), {
+          origin: Astro.url.origin,
+          publicId,
+          accessToken,
+          currency,
+          subtotalCents,
+          shippingCents: selectedShipping.amountCents,
+          shippingLabel: selectedShipping.label,
+          shippingWeightGrams: selectedShipping.weightGrams,
+          deliveryMethod: selectedShipping.deliveryMethod,
+          itemsJson,
+          email: addr.email,
+          shippingAddress: selectedShipping.address,
+          reservationId: publicId,
+        });
+        if (!minted.payUrl) throw new Error('Lightning backend did not return a payment URL.');
+        return Astro.redirect(minted.payUrl, 303);
+      }
+      const provider = await getPaymentProvider(rail);
+      const result = await provider.createCheckout({
+        lineItems: lines.map((line) => ({
+          name: line.name,
+          amountCents: line.unitPriceCents,
+          currency,
+          quantity: line.qty,
+        })),
+        successUrl: `${Astro.url.origin}/order/${accessToken}`,
+        cancelUrl: `${Astro.url.origin}/cart`,
+        email: addr.email,
+        orderItemsJson: itemsJson,
+        metadata: { public_id: publicId, reservation_id: publicId },
+        accessToken,
+        selectedShipping,
+      });
+      return Astro.redirect(result.url, 303);
+    } catch (error) {
+      await releaseInventoryReservation(env.DB, publicId, purgeStockProductCache);
+      await deleteGuestAccessIfUnsettled(env.DB, publicId);
+      console.error(JSON.stringify({
+        event: 'checkout_create_failed',
+        rail,
+        message: error instanceof Error ? error.message : String(error),
+      }));
+      errors.push('That payment method is temporarily unavailable. Please try again or choose another.');
+    }
+  }
+}
+
+const showShipping = options.length > 0;
+
 const hasErrors = errors.length > 0;
 ---
 
-<Layout title="Checkout" description="Enter your shipping details.">
+<Layout title="Checkout">
   <div class="mx-auto max-w-lg">
     {
       rail === 'demo' && (
@@ -379,6 +350,11 @@ const hasErrors = errors.length > 0;
     <p class="mb-6 text-sm text-muted">
       Subtotal {formatPrice(subtotalCents, currency)} · {lines.length} item{lines.length === 1 ? '' : 's'}
     </p>
+    {payOnDelivery && (
+      <p class="mb-4 text-sm text-muted">
+        Pay on delivery is available in {settings.payOnDeliveryRegions.map((area) => area.region).join(', ')}.
+      </p>
+    )}
 
     {
       hasErrors && (
@@ -460,6 +436,7 @@ const hasErrors = errors.length > 0;
               class="w-full rounded-md border border-line px-3 py-2"
             />
           </label>
+          {requiresShipping && <Fragment>
           <label class="block text-sm">
             <span class="mb-1 block font-medium">Full name</span>
             <input type="text" name="name" value={addr.name} required class="w-full rounded-md border border-line px-3 py-2" />
@@ -478,14 +455,14 @@ const hasErrors = errors.length > 0;
               <input type="text" name="city" value={addr.city} required class="w-full rounded-md border border-line px-3 py-2" />
             </label>
             <label class="block text-sm">
-              <span class="mb-1 block font-medium">State / Province</span>
-              <input type="text" name="state" value={addr.state} class="w-full rounded-md border border-line px-3 py-2" />
+              <span class="mb-1 block font-medium">Region / State</span>
+              <input type="text" name="state" value={addr.state} required={payOnDelivery} class="w-full rounded-md border border-line px-3 py-2" />
             </label>
           </div>
           <div class="grid grid-cols-2 gap-3">
             <label class="block text-sm">
-              <span class="mb-1 block font-medium">Postal code</span>
-              <input type="text" name="postal" value={addr.postal} required class="w-full rounded-md border border-line px-3 py-2" />
+              <span class="mb-1 block font-medium">Postal code or digital address</span>
+              <input type="text" name="postal" value={addr.postal} class="w-full rounded-md border border-line px-3 py-2" />
             </label>
             <label class="block text-sm">
               <span class="mb-1 block font-medium">Country</span>
@@ -510,11 +487,12 @@ const hasErrors = errors.length > 0;
               <p class="text-xs text-faint">Ships to: {knownCountries.join(', ')}</p>
             )
           }
+          </Fragment>}
           <button
             type="submit"
             class="w-full rounded-md bg-brand px-4 py-2.5 font-medium text-on-brand hover:bg-brand-hover"
           >
-            Continue to shipping →
+            {requiresShipping ? 'Continue to shipping' : RAIL_LABEL[rail]} →
           </button>
         </form>
       )

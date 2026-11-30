@@ -3,6 +3,10 @@ import { env } from 'cloudflare:workers';
 import Layout from '../../layouts/Layout.astro';
 import { formatPrice, getConfig } from '../../config';
 import { getOrderByPublicId, listOrderItems } from '../../features/orders/db';
+import { recordPaidWebhookOrder } from '../../features/orders/recordWebhook';
+import { getReservationStatusSnapshot } from '../../features/orders/reservations';
+import { getPendingByPublicId } from '../../features/payments/lightning/pending';
+import { getPaymentProvider } from '../../features/payments';
 import { orderNumber } from '../../features/orders/number';
 import { isLegacyPublicId, publicIdToken } from '../../features/ids/publicId.ts';
 import { isAccessToken } from '../../features/ids/token.ts';
@@ -16,9 +20,37 @@ import { catalogPath } from '../../features/settings/home';
 // as an unknown token.
 const { token } = Astro.params;
 let order = null;
+let pending = null;
+let deliveryCancelled = false;
 if (token && isAccessToken(token)) {
   const access = await resolveAccessToken(env.DB, token);
-  order = access ? await getOrderByPublicId(env.DB, access.order_public_id) : null;
+  if (access) {
+    order = await getOrderByPublicId(env.DB, access.order_public_id);
+    if (!order && !access.hidden_at) {
+      pending = await getPendingByPublicId(env.DB, access.order_public_id);
+      if (pending?.backend === 'pay_on_delivery') {
+        const reservation = await getReservationStatusSnapshot(env.DB, access.order_public_id);
+        deliveryCancelled = reservation?.status === 'released';
+      }
+      if (pending?.backend === 'paystack' && Astro.url.searchParams.get('reference') === pending.payment_hash) {
+        try {
+          const paystack = await getPaymentProvider('paystack');
+          const result = await paystack.verifyCheckout!(pending.payment_hash);
+          await recordPaidWebhookOrder(result, Astro.url.origin, 'paystack', Astro.locals.settings);
+        } catch (error) {
+          console.error('Paystack return verification failed:', error);
+        }
+        return new Response(null, {
+          status: 303,
+          headers: {
+            location: `/order/${token}`,
+            'cache-control': 'private, no-store',
+            'referrer-policy': 'no-referrer',
+          },
+        });
+      }
+    }
+  }
 } else if (token && isLegacyPublicId(token)) {
   order = await getOrderByPublicId(env.DB, token);
 } else if (token) {
@@ -33,7 +65,8 @@ Astro.response.headers.set('referrer-policy', 'no-referrer');
 // before it exists. If found, it's confirmed — clear the cart and show it.
 // clearCart (not a raw delete) so the script-readable count cookie goes with it
 // and the header badge can't survive the purchase.
-if (order) clearCart(Astro.cookies);
+const deliveryPayment = pending?.backend === 'pay_on_delivery' ? pending : null;
+if (order || (deliveryPayment && !deliveryCancelled)) clearCart(Astro.cookies);
 const items = order ? await listOrderItems(env.DB, order.id) : [];
 
 // Customer reference: the ord_ token portion for new orders; legacy orders keep
@@ -45,6 +78,8 @@ const orderRef = order
 // Human label for the rail the order was paid on (NULL = legacy, hidden).
 const PAYMENT_LABELS: Record<string, string> = {
   stripe: 'Card',
+  paystack: 'Paystack',
+  pay_on_delivery: 'Pay on delivery',
   lightning: 'Lightning',
   opennode: 'Bitcoin',
   demo: 'Demo (no charge)',
@@ -54,7 +89,7 @@ const paymentLabel = order?.payment_method ? PAYMENT_LABELS[order.payment_method
 const shopHref = catalogPath(Astro.locals.settings?.homePage);
 ---
 
-<Layout title={order ? 'Order confirmed' : 'Confirming your order'}>
+<Layout title={order ? 'Order confirmed' : deliveryPayment ? 'Pay on delivery' : 'Confirming your order'}>
   {
     order ? (
       <Fragment>
@@ -134,14 +169,24 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
           &larr; Continue shopping
         </a>
       </Fragment>
+    ) : deliveryPayment ? (
+      <Fragment>
+        <h1 class="mb-2 font-serif text-3xl tracking-tight">
+          {deliveryCancelled ? 'Delivery cancelled' : 'Delivery order received'}
+        </h1>
+        {!deliveryCancelled && <p class="text-muted">
+          Pay {formatPrice(deliveryPayment.amount_total_cents, deliveryPayment.currency)} when your order is delivered.
+          Your payment confirmation will appear on this page after the store records it.
+        </p>}
+        <a href={shopHref} class="mt-6 inline-block text-accent hover:underline">Continue shopping</a>
+      </Fragment>
     ) : (
       <Fragment>
         {/* Order not recorded yet — poll until the webhook lands (no JS). */}
         <meta http-equiv="refresh" content="3" />
         <h1 class="mb-2 font-serif text-3xl tracking-tight sm:text-4xl">Confirming your order…</h1>
         <p class="text-muted">
-          Your payment went through and we're recording your order. This page
-          refreshes automatically — it usually takes just a few seconds.
+          We're waiting for payment confirmation. This page refreshes automatically.
         </p>
       </Fragment>
     )

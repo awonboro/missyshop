@@ -9,9 +9,8 @@ import { parsePublicId } from '../features/ids/publicId.ts';
 import { lineUnitPriceCents } from '../features/cart/key';
 import { shippingFor } from '../features/shipping/effective';
 import { shipmentWeightFor } from '../features/shipping/lines';
-import { stripeDestination } from '../features/shipping/destination';
 import { readCart, resolveCart } from '../features/cart/cart';
-import { enabledMethods } from '../features/payments';
+import { browserMethods } from '../features/payments';
 import ProductImage from '../features/products/ProductImage.astro';
 
 // Express checkout — a single payment-method-picker step (first listed = the
@@ -121,20 +120,17 @@ if (isBuyNow && productPublicId) {
 const totalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
 
 // Only the actually-usable rails, default first. None → no checkout (cart-style).
-const methods = Astro.locals.settings ? enabledMethods(Astro.locals.settings) : [];
-if (methods.length === 0) return Astro.redirect(backHref, 303);
-
 const effectiveShipping = shippingFor(Astro.locals.settings).config;
-const destination = stripeDestination(
-  Astro.locals.settings,
-  effectiveShipping,
-  shipmentWeightFor(weightLines).shippingRequired,
-  Astro.request.headers.get('cf-ipcountry'),
-);
+const ships = effectiveShipping.enabled && shipmentWeightFor(weightLines).shippingRequired;
+const methods = Astro.locals.settings
+  ? browserMethods(Astro.locals.settings, ships ? effectiveShipping : undefined)
+  : [];
+if (methods.length === 0) return Astro.redirect(backHref, 303);
 
 const heading = isBuyNow ? 'Buy now' : 'Checkout';
 const METHOD: Record<string, { label: string; hint: string }> = {
-  stripe: { label: 'Pay with card', hint: 'Visa, Mastercard, Apple Pay & more' },
+  paystack: { label: 'Pay with Paystack', hint: 'Card and mobile money' },
+  pay_on_delivery: { label: 'Pay on delivery', hint: 'Available for eligible delivery addresses' },
   lightning: { label: 'Pay with Lightning ⚡', hint: 'Instant — from any Lightning wallet' },
   opennode: { label: 'Pay with Bitcoin', hint: 'On-chain or Lightning (OpenNode)' },
   demo: { label: 'Demo checkout', hint: 'Simulated — places a real test order, no charge' },
@@ -182,28 +178,6 @@ const METHOD: Record<string, { label: string; hint: string }> = {
               <input type="hidden" name={c.name} value={c.value} />
             ))}
             <input type="hidden" name="method" value={m} />
-            {/* Stripe prices its static rate list from this choice; the other
-                rails collect the address on /checkout. A single remaining country
-                still submits, or the server would fall back to the raw first
-                zone — possibly the very country the Stripe filter removed. */}
-            {m === 'stripe' && destination.showSelect && (
-              <label class="mb-2 flex items-center justify-between gap-2 text-xs uppercase tracking-widest text-muted">
-                Ship to
-                <select
-                  name="country"
-                  class="rounded-md border border-line px-2 py-1.5 text-sm normal-case tracking-normal text-ink"
-                >
-                  {destination.countries.map((c) => (
-                    <option value={c} selected={c === destination.defaultCountry}>
-                      {destination.label(c)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {m === 'stripe' && destination.hiddenOnly && (
-              <input type="hidden" name="country" value={destination.countries[0]} />
-            )}
             <button
               type="submit"
               class={`flex w-full items-center justify-between gap-3 rounded-lg px-5 py-3 text-left transition ${

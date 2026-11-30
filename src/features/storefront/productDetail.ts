@@ -4,7 +4,8 @@ import { getProductBySlug, listProductImages, type Product } from '../products/d
 import { listVariants, listExtras } from '../products/variants';
 import { categoriesForProduct, relatedProducts } from '../categories/db';
 import { getRelatedStored, storeRelatedIds } from '../search';
-import { enabledMethods } from '../payments';
+import { browserMethods } from '../payments';
+import { shippingFor } from '../shipping/effective';
 import { markdownExcerpt, renderMarkdown } from '../pages/markdown.ts';
 import { productImageSources, productImageUrl, type ImageDelivery } from '../products/image';
 import { stockState } from '../products/stock';
@@ -153,7 +154,8 @@ export async function loadProductDetail(
     };
   });
 
-  const offered = options.settings ? enabledMethods(options.settings) : [];
+  const shipping = product.requires_shipping !== 0 ? shippingFor(options.settings).config : undefined;
+  const offered = options.settings ? browserMethods(options.settings, shipping) : [];
   const canCheckout = offered.length > 0;
   const cartEnabled = options.settings?.cartEnabled ?? true;
   const buyNowEnabled = options.settings?.buyNowEnabled ?? true;

@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { DEFAULT_DELIVERY_REGIONS, parseDeliveryRegions, type DeliveryRegion } from '../payments/deliveryRegions';
 import { normalizeTimeZone } from './timeZone';
 import {
   parseRuntimeShippingConfig,
@@ -48,7 +49,8 @@ export type SettingKey =
   | 'email_notify_to' // owner "new order" alert recipient; absent = store.config.ts notifyTo
   | 'turnstile_enabled' // '1' = bot challenge on (admin login + customer sign-in); absent = off
   | 'turnstile_site_key' // Turnstile public sitekey
-  | 'payment_provider' // 'stripe' | 'lightning' | 'opennode' | 'demo'; absent = stripe
+  | 'payment_provider' // 'paystack' | 'lightning' | 'opennode' | 'demo'; absent = paystack
+  | 'pay_on_delivery_regions'
   | 'lightning_backend' // 'phoenixd' | 'lnbits'; absent = phoenixd
   | 'lnbits_url' // LNbits node URL (the invoice/read key is in the vault)
   | 'phoenixd_url' // phoenixd node URL (the password is in the vault)
@@ -120,8 +122,9 @@ export interface StoreSettings {
   turnstileEnabled: boolean;
   /** Turnstile public sitekey, or null. (The secret lives in the vault.) */
   turnstileSiteKey: string | null;
-  /** Default payment rail (Settings → Payments). Default 'stripe'. */
-  paymentProvider: 'stripe' | 'lightning' | 'opennode' | 'demo';
+  /** Default online payment rail (Settings → Payments). */
+  paymentProvider: 'paystack' | 'lightning' | 'opennode' | 'demo';
+  payOnDeliveryRegions: DeliveryRegion[];
   /** Self-hosted Lightning node (when provider/rail is lightning). Default 'phoenixd'. */
   lightningBackend: 'phoenixd' | 'lnbits';
   /** Lightning node URLs, or null. (The key/password live in the vault.) */
@@ -221,7 +224,11 @@ export function parseStoreSettings(
       map.get('payment_provider') === 'lightning' ? 'lightning'
       : map.get('payment_provider') === 'opennode' ? 'opennode'
       : map.get('payment_provider') === 'demo' ? 'demo'
-      : 'stripe',
+      : 'paystack',
+    payOnDeliveryRegions:
+      map.get('pay_on_delivery_regions') === 'off'
+        ? []
+        : (parseDeliveryRegions(map.get('pay_on_delivery_regions') ?? DEFAULT_DELIVERY_REGIONS) ?? []),
     lightningBackend: map.get('lightning_backend') === 'lnbits' ? 'lnbits' : 'phoenixd',
     lnbitsUrl: map.get('lnbits_url') ?? null,
     phoenixdUrl: map.get('phoenixd_url') ?? null,

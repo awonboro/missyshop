@@ -17,4 +17,5 @@ import type { DeepPartial, SiteConfig } from './config';
  */
 export const storeOverrides: DeepPartial<SiteConfig> = {
   currency: 'ghs',
+  payments: { provider: 'paystack' },
 };

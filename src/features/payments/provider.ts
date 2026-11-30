@@ -2,6 +2,7 @@ import type { PaidOrderInput, ShippingAddress } from '../orders/db';
 
 /** Keep anonymous hosted inventory holds short and aligned with provider expiry. */
 export const STRIPE_CHECKOUT_TTL_SECONDS = 30 * 60;
+export const PAYSTACK_CHECKOUT_TTL_SECONDS = 30 * 60;
 export const OPENNODE_CHECKOUT_TTL_SECONDS = 10 * 60;
 export const RESERVATION_EXPIRY_GRACE_SECONDS = 5 * 60;
 
@@ -32,6 +33,8 @@ export interface CreateCheckoutParams {
   lineItems: CheckoutLineItem[];
   successUrl: string;
   cancelUrl: string;
+  /** Customer contact required by hosted providers even for digital orders. */
+  email?: string;
   /** Small opaque values echoed back on the webhook (provider limits apply). */
   metadata?: Record<string, string>;
   /**
@@ -133,6 +136,8 @@ export interface PaymentProvider {
    * signature header from `headers`. Throws on an invalid/forged signature.
    */
   verifyWebhook(payload: string, headers: Headers): Promise<WebhookResult>;
+  /** Verify payment directly after a customer returns from hosted checkout. */
+  verifyCheckout?(reference: string): Promise<WebhookResult>;
   /**
    * Fully refund the payment for a provider session id. Throws on failure.
    * OPTIONAL — Lightning has no native refund (you'd pay a new invoice back to

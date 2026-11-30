@@ -14,14 +14,13 @@ interface Guide {
   steps: string[];
 }
 const GUIDES: Record<string, Guide> = {
-  stripe: {
-    title: 'Set up card payments (Stripe)',
-    intro: 'Accept Visa, Mastercard, Apple Pay and more via Stripe Checkout.',
+  paystack: {
+    title: 'Set up Paystack',
+    intro: 'Accept online payments in Ghanaian cedis through Paystack.',
     steps: [
-      'Create a Stripe account and grab your Secret key from dashboard.stripe.com/apikeys.',
-      'Paste it in Admin → Settings → Payment keys (Stripe secret key). It’s stored encrypted in your database.',
-      `Add a webhook endpoint in Stripe pointing at ${origin}/api/webhook/stripe (events: checkout.session.completed, checkout.session.async_payment_succeeded, and charge.refunded — the last one syncs refunds you make in the Stripe Dashboard back to your orders).`,
-      'Paste the signing secret it gives you into Payment keys (Stripe webhook signing secret). The card button goes live automatically.',
+      'Copy the secret key from the test or live mode of your Paystack dashboard.',
+      'Save the key in Admin → Settings → Payments → Paystack.',
+      `Configure ${origin}/api/webhook/paystack in your Paystack dashboard. If you generate a webhook signing secret there, save it in the same Admin form.`,
     ],
   },
   lightning: {

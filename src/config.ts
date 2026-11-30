@@ -109,18 +109,11 @@ export interface SiteConfig {
     topK: number;
   };
   /**
-   * Payment method. The checkout + webhook routes depend on the PaymentProvider
-   * port (features/payments), so this just selects which adapter is active:
-   * - 'stripe'    — hosted card checkout (default).
-   * - 'lightning' — Bitcoin Lightning via a self-hosted node (phoenixd / LNbits);
-   *                 minshop mints a BOLT11 invoice and renders its own /pay page.
-   * - 'opennode'  — hosted Lightning checkout (OpenNode; custodial processor).
-   * Overridable per-environment via the PAYMENT_PROVIDER var (wrangler.jsonc).
-   * NOTE: the Lightning flows are total-of-line-items only — shipping address,
-   * Stripe Tax, and promo codes are Stripe-Checkout features and are skipped.
+   * The default online adapter and Lightning invoice settings. Runtime payment
+   * selection and credentials live in Admin → Settings → Payments.
    */
   payments: {
-    provider: 'stripe' | 'lightning' | 'opennode';
+    provider: 'stripe' | 'paystack' | 'lightning' | 'opennode';
     lightning: {
       /** Which self-hosted node mints invoices when provider is 'lightning'. */
       backend: 'phoenixd' | 'lnbits';

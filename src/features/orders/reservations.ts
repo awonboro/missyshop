@@ -222,9 +222,8 @@ export async function markInventoryReservationTerminal(
 }
 
 /**
- * Reclaim expired self-rendered Lightning and Demo payments before a new hold.
- * Hosted methods release only from verified provider expiry/failure webhooks: a
- * payment may have completed before local expiry while its webhook is delayed.
+ * Reclaim expired local inventory holds before a new hold. Paystack can still
+ * settle after the local window, using the retained reservation snapshot.
  */
 export async function releaseExpiredReservations(
   db: D1Database,
@@ -233,7 +232,7 @@ export async function releaseExpiredReservations(
 ): Promise<void> {
   const { results } = await db
     .prepare(
-      "SELECT public_id FROM checkout_reservations WHERE payment_method IN ('lightning', 'demo') AND status = 'active' AND expires_at <= datetime('now') ORDER BY expires_at LIMIT ?",
+      "SELECT public_id FROM checkout_reservations WHERE payment_method IN ('lightning', 'demo', 'paystack') AND status = 'active' AND expires_at <= datetime('now') ORDER BY expires_at LIMIT ?",
     )
     .bind(limit)
     .all<{ public_id: string }>();
@@ -249,7 +248,7 @@ export async function releaseExpiredReservations(
   await purgeTransitions(db, changedProductIds, purger);
 }
 
-/** Expire one locally authoritative self-rendered hold during a status read. */
+/** Expire one locally timed hold during a status read. */
 export async function expireSelfRenderedReservation(
   db: D1Database,
   publicId: string,
@@ -258,7 +257,7 @@ export async function expireSelfRenderedReservation(
   const eligible = await db
     .prepare(
       `SELECT public_id FROM checkout_reservations
-       WHERE public_id = ? AND payment_method IN ('lightning', 'demo')
+       WHERE public_id = ? AND payment_method IN ('lightning', 'demo', 'paystack')
          AND status = 'active' AND expires_at <= datetime('now')`,
     )
     .bind(publicId)
@@ -283,7 +282,7 @@ export async function reserveInventory(
   publicId: string,
   items: ReservationItem[],
   ttlSeconds: number,
-  paymentMethod: 'stripe' | 'opennode' | 'lightning' | 'demo',
+  paymentMethod: 'stripe' | 'paystack' | 'pay_on_delivery' | 'opennode' | 'lightning' | 'demo',
   purger?: StockTransitionPurger,
   release: DigitalDeliveryRelease = DIGITAL_DELIVERY_RELEASE,
 ): Promise<boolean> {

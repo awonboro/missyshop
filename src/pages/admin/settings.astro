@@ -18,6 +18,7 @@ import {
   isPaymentMethod,
   type PaymentMethod,
 } from '../../features/payments';
+import { parseDeliveryRegions } from '../../features/payments/deliveryRegions';
 import {
   getStoreSettings,
   setSetting,
@@ -83,7 +84,7 @@ if (Astro.request.method === 'POST') {
     // `disabled` carries the NEW state the click applies (1 = turn off, 0 = turn on).
     const disabled = String(form.get('disabled')) === '1';
     const current = await getStoreSettings(env.DB);
-    if (!isPaymentMethod(method)) {
+    if (!isPaymentMethod(method) || method === 'stripe') {
       validationError = 'Unknown payment method.';
     } else if (!disabled && !isMethodAvailable(method, current, capabilities.vault)) {
       validationError = 'Configure this payment method before enabling it.';
@@ -96,20 +97,12 @@ if (Astro.request.method === 'POST') {
     if (feature === 'cart_enabled' || feature === 'buy_now_enabled') {
       await setFeatureEnabled(env.DB, feature, on);
     } else if (
-      feature === 'discounts_enabled' ||
-      feature === 'tax_enabled' ||
       feature === 'accounts_enabled' ||
       feature === 'image_optimize' ||
       feature === 'shipping_enabled'
     ) {
       let prerequisiteError = '';
-      if (on && (feature === 'discounts_enabled' || feature === 'tax_enabled')) {
-        const stripeSecret = await getSecret(env.DB, 'stripe_secret_key');
-        const stripeWebhook = await getSecret(env.DB, 'stripe_webhook_secret');
-        if (!stripeSecret || !stripeWebhook) {
-          prerequisiteError = 'Configure Stripe before enabling this Stripe-only feature.';
-        }
-      } else if (on && feature === 'accounts_enabled') {
+      if (on && feature === 'accounts_enabled') {
         if (!env.AUTH_SECRET) {
           prerequisiteError = 'Set AUTH_SECRET before enabling customer accounts.';
         } else if (!(await getEmailProvider())) {
@@ -256,6 +249,8 @@ if (Astro.request.method === 'POST') {
     const disabled = new Set(current.disabledPaymentMethods);
     if (
       !isPaymentMethod(prov) ||
+      prov === 'stripe' ||
+      prov === 'pay_on_delivery' ||
       !isMethodAvailable(prov, current, capabilities.vault) ||
       disabled.has(prov)
     ) {
@@ -264,11 +259,25 @@ if (Astro.request.method === 'POST') {
       await setSetting(
         env.DB,
         'payment_provider',
-        prov === 'stripe' ? null : prov,
+        prov === 'paystack' ? null : prov,
       );
     }
   } else if (action === 'save_stripe') {
     await applySecrets(['stripe_secret_key', 'stripe_webhook_secret']);
+  } else if (action === 'save_paystack') {
+    await applySecrets(['paystack_secret_key', 'paystack_webhook_secret']);
+  } else if (action === 'save_delivery_regions') {
+    const value = String(form.get('delivery_regions') ?? '').trim();
+    const regions = parseDeliveryRegions(value);
+    if (!regions) {
+      validationError = 'Enter one country code and region per line, for example GH:Greater Accra.';
+    } else {
+      await setSetting(
+        env.DB,
+        'pay_on_delivery_regions',
+        regions.map(({ country, region }) => `${country}:${region}`).join('\n') || 'off',
+      );
+    }
   } else if (action === 'save_lightning') {
     const requestedBackend = String(form.get('lightning_backend') ?? '');
     if (requestedBackend !== 'lnbits' && requestedBackend !== 'phoenixd') {
@@ -412,18 +421,6 @@ const baseFeatureRows: { key: string; label: string; desc: string; on: boolean }
     on: settings.buyNowEnabled,
   },
   {
-    key: 'discounts_enabled',
-    label: 'Discount codes',
-    desc: 'Show the promo-code field at checkout. Codes are created in the Stripe Dashboard.',
-    on: settings.discountsEnabled ?? cfg.discounts.enabled,
-  },
-  {
-    key: 'tax_enabled',
-    label: 'Automatic tax',
-    desc: 'Charge sales tax / VAT via Stripe Tax — activate Stripe Tax in the Dashboard first.',
-    on: settings.taxEnabled ?? cfg.tax.enabled,
-  },
-  {
     key: 'accounts_enabled',
     label: 'Customer accounts',
     desc: 'Passwordless (magic-link) customer login. Needs AUTH_SECRET + email configured.',
@@ -442,7 +439,7 @@ const featureRows = baseFeatureRows.map((row) => ({
 }));
 
 const paymentMethods: { m: PaymentMethod; label: string }[] = [
-  { m: 'stripe', label: 'Card (Stripe)' },
+  { m: 'paystack', label: 'Paystack' },
   { m: 'lightning', label: 'Lightning' },
   { m: 'opennode', label: 'Bitcoin (OpenNode)' },
   { m: 'demo', label: 'Demo checkout' },
@@ -986,18 +983,53 @@ const sections = [
     </form>
 
     <div class="space-y-4">
-      {/* Card (Stripe) */}
+      {/* Paystack */}
       <div class="rounded-lg border border-gray-200 bg-white p-4">
         <div class="mb-3 flex items-center justify-between gap-3">
           <div>
-            <p class="font-medium">Card (Stripe)</p>
-            <p class={pmMap.stripe.installed ? 'text-xs text-gray-500' : 'text-xs text-amber-700'}>
-              {pmMap.stripe.installed ? 'Live' : 'Add both Stripe keys to go live'}
-            </p>
+            <p class="font-medium">Paystack</p>
+            <p class="text-xs text-gray-500">Card and mobile money in {cfg.currency.toUpperCase()}</p>
           </div>
-          {pmMap.stripe.installed && <MethodToggle method="stripe" enabled={pmMap.stripe.enabled} label="Card (Stripe)" />}
+          {pmMap.paystack.installed && <MethodToggle method="paystack" enabled={pmMap.paystack.enabled} label="Paystack" />}
         </div>
         <form method="POST" class="space-y-3 border-t border-gray-100 pt-3">
+          <input type="hidden" name="_action" value="save_paystack" />
+          <SecretField name="paystack_secret_key" label="Secret key" hint="sk_live_… or sk_test_…" storedInD1={inD1('paystack_secret_key')} vault={vault} />
+          <SecretField name="paystack_webhook_secret" label="Webhook signing secret" hint="whsec_… if configured in Paystack" storedInD1={inD1('paystack_webhook_secret')} vault={vault} />
+          <p class="text-xs text-gray-600">Set the Paystack webhook URL to <code>{Astro.url.origin}/api/webhook/paystack</code>.</p>
+          {vault && <button type="submit" class="rounded bg-brand px-4 py-2 text-sm font-medium text-white">Save Paystack</button>}
+        </form>
+      </div>
+
+      <div class="rounded-lg border border-gray-200 bg-white p-4">
+        <div class="mb-3 flex items-center justify-between gap-3">
+          <div>
+            <p class="font-medium">Pay on delivery</p>
+            <p class="text-xs text-gray-500">Requires a delivery rate for the destination. Manage requests under Orders.</p>
+          </div>
+          {settings.payOnDeliveryRegions.length > 0 && (
+            <MethodToggle method="pay_on_delivery" enabled={!disabledSet.has('pay_on_delivery')} label="Pay on delivery" />
+          )}
+        </div>
+        <form method="POST" class="space-y-3 border-t border-gray-100 pt-3">
+          <input type="hidden" name="_action" value="save_delivery_regions" />
+          <label class="block text-sm font-medium">
+            Eligible regions
+            <textarea
+              name="delivery_regions"
+              rows="3"
+              maxlength="4200"
+              class="mt-1 block w-full max-w-sm rounded border border-gray-300 px-2 py-1 font-mono text-sm"
+            >{settings.payOnDeliveryRegions.map(({ country, region }) => `${country}:${region}`).join('\n')}</textarea>
+          </label>
+          <p class="text-xs text-gray-600">Enter one region per line in the format <code>GH:Greater Accra</code>. Clear the list to turn off pay on delivery.</p>
+          <button type="submit" class="rounded bg-brand px-4 py-2 text-sm font-medium text-white">Save eligible regions</button>
+        </form>
+      </div>
+
+      <details class="rounded-lg border border-gray-200 bg-white p-4">
+        <summary class="cursor-pointer font-medium">Stripe settings for existing orders</summary>
+        <form method="POST" class="mt-3 space-y-3 border-t border-gray-100 pt-3">
           <input type="hidden" name="_action" value="save_stripe" />
           <SecretField name="stripe_secret_key" label="Secret key" hint="sk_live_… or sk_test_…" storedInD1={inD1('stripe_secret_key')} vault={vault} />
           <SecretField name="stripe_webhook_secret" label="Webhook signing secret" hint="whsec_…" storedInD1={inD1('stripe_webhook_secret')} vault={vault} />
@@ -1007,7 +1039,7 @@ const sections = [
             </button>
           )}
         </form>
-      </div>
+      </details>
 
       {/* Lightning */}
       <div class="rounded-lg border border-gray-200 bg-white p-4">
