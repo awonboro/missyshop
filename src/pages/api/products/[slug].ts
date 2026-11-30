@@ -34,6 +34,7 @@ export const GET: APIRoute = async ({ params, url }) => {
         variants,
         extras,
         imageBaseUrl: getConfig().images.baseUrl,
+          currency: getConfig().currency,
       },
     ),
   );

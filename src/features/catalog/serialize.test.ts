@@ -26,6 +26,13 @@ const base: Product = {
 const ORIGIN = 'https://shop.example.com';
 
 describe('toCatalogProduct', () => {
+  it('can display a legacy product price in the effective store currency', () => {
+    expect(toCatalogProduct(base, [], ORIGIN, { currency: 'ghs' }).price).toEqual({
+      amount: base.price_cents / 100,
+      cents: base.price_cents,
+      currency: 'GHS',
+    });
+  });
   it('builds the public shape with absolute urls', () => {
     const c = toCatalogProduct(base, ['Apparel'], ORIGIN);
     expect(c).toMatchObject({

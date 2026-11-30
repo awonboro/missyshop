@@ -68,10 +68,11 @@ export function toCatalogProduct(
   p: Product,
   categoryNames: string[],
   origin: string,
-  options?: { variants?: ProductVariant[]; extras?: ProductExtra[]; imageBaseUrl?: string },
+  options?: { variants?: ProductVariant[]; extras?: ProductExtra[]; imageBaseUrl?: string; currency?: string },
 ): CatalogProduct {
   const variants = options?.variants;
   const extras = options?.extras;
+  const currency = options?.currency ?? p.currency;
   const hasVariants = !!variants && variants.length > 0;
 
   const out: CatalogProduct = {
@@ -79,7 +80,7 @@ export function toCatalogProduct(
     slug: p.slug,
     name: p.name,
     description: p.description,
-    price: money(p.price_cents, p.currency),
+    price: money(p.price_cents, currency),
     // With variants, availability comes from them (the variant is the SKU).
     in_stock: hasVariants ? variants!.some((v) => v.stock > 0) : p.stock > 0,
     variant_label: p.variant_label,
@@ -92,7 +93,7 @@ export function toCatalogProduct(
     out.variants = variants.map((v) => ({
       id: requirePublicId(v.public_id, v.id, 'variant'),
       label: v.label,
-      price: money(v.price_cents, p.currency),
+      price: money(v.price_cents, currency),
       in_stock: v.stock > 0,
       sku: v.sku,
     }));
@@ -101,7 +102,7 @@ export function toCatalogProduct(
     out.extras = extras.map((e) => ({
       id: requirePublicId(e.public_id, e.id, 'extra'),
       label: e.label,
-      price_delta: money(e.price_delta_cents, p.currency),
+      price_delta: money(e.price_delta_cents, currency),
     }));
   }
   return out;
