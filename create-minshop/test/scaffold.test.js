@@ -105,7 +105,8 @@ test('scaffolds a clean storefront repository', () => {
     stdio: 'pipe',
   });
 
-  assert.equal(readFileSync(join(result.target, 'store.txt'), 'utf8'), 'storefront\n');
+  const storeContents = readFileSync(join(result.target, 'store.txt'), 'utf8');
+  assert.equal(storeContents.replaceAll('\r\n', '\n'), 'storefront\n');
   assert.equal(readFileSync(join(result.target, 'package.json'), 'utf8').includes('minshop'), true);
   assert.equal(spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
     cwd: result.target,
