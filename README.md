@@ -5,7 +5,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/create-minshop)](https://www.npmjs.com/package/create-minshop)
 [![License: MIT](https://img.shields.io/github/license/ddyy/minshop)](LICENSE)
 
-An open-source store an agent can pay for itself. Agents read the catalog and pay a Lightning invoice with no human in the loop — over plain JSON or over MCP; people check out the normal way with Stripe. Merchants can run the store over MCP too.
+An open-source store an agent can pay for itself. Agents read the catalog and pay a Lightning invoice over JSON or MCP. Shoppers can pay with Paystack, or pay on delivery in eligible areas.
 
 It's a small, server-rendered store for Cloudflare Workers (D1 + R2) with a full admin, multiple payment rails, and an optional MCP server, within the free tier to start. No brand is baked in: store name and time zone are set during onboarding, so it clones cleanly as a template.
 
@@ -56,10 +56,8 @@ MCP dependencies. Use `--no-install` to only scaffold the files, or
 - **Search** — FTS5 full-text (bm25, prefix match, typo-correct), no JS — or optional **semantic search** via Workers AI + Vectorize (see [Search](#search))
 - **Categories** — nested (arbitrary-depth tree), many-to-many with products; storefront category pages with breadcrumbs + sub-category drill-down (recursive descendant queries)
 - **Admin** — products, categories, pages, media, orders, customers, fulfillment, CSV export, and runtime store settings
-- **Payments** — Stripe Checkout, self-hosted Bitcoin Lightning (phoenixd or LNbits), hosted OpenNode, or a built-in demo rail; configure enabled methods and the default in Admin (see [Payments](#payments))
+- **Payments** — Paystack, regional pay on delivery, self-hosted Bitcoin Lightning (phoenixd or LNbits), hosted OpenNode, and a demo rail. Configure methods in [Admin → Settings → Payments](#payments).
 - **Shipping** — merchant-managed zones, flat **or weight-banded** rates, and free-over-threshold rules, edited in Admin with no redeploy; supported checkout flows capture the address, chosen service, and shipping cost on the order
-- **Discount codes** — promo-code field enabled from Admin; codes are created/managed in the Stripe Dashboard, and the applied discount is captured onto the order
-- **Tax** — sales tax / VAT via Stripe Tax (off by default — **activate Stripe Tax in the Dashboard first**); computed from the customer address and captured onto the order
 - **Order email** — confirmation email behind an `EmailProvider` seam with two adapters: **Resend** (HTTPS API, works on the Workers free plan) or **Cloudflare Email** (binding, paid plan); configured in Admin and a safe no-op until a provider is ready
 - **Pages** — merchant-authored Markdown pages at `/pages/<slug>`, with a split-view editor, live preview, and layout presets (see [Pages](#pages))
 - **Media library** — one place that owns every uploaded file; products, pages, and the logo record how each is used (see [Media library](#media-library))
@@ -70,11 +68,11 @@ MCP dependencies. Use `--no-install` to only scaffold the files, or
 
 A few decisions in here are worth reading even if you never deploy a store:
 
-- **Payments sit behind a port.** Checkout and webhook routes depend on a `PaymentProvider` interface rather than any one vendor. Stripe, Lightning (phoenixd or LNbits), OpenNode, and the demo rail are adapters, so adding a rail is one adapter plus its webhook route. Storage works the same way (`StorageProvider`, with R2 as the adapter).
+- **Payments sit behind a port.** Checkout and webhook routes depend on `PaymentProvider`. Paystack, pay on delivery, Lightning, OpenNode, and Demo are adapters. Storage uses the same pattern with R2.
 - **HTML first, JS as enhancement.** Pages render on the server and ship near-zero client JavaScript. Cart, search, and checkout all work with JS disabled; the cart drawer and live search are progressive enhancements layered on plain forms.
 - **Search without a search service.** Full-text search runs on SQLite FTS5 inside D1, with bm25 ranking, prefix matching, and typo correction. Semantic search (Workers AI + Vectorize) is an optional flag, not a dependency.
 - **Cache invalidation follows what shoppers can see.** Cached pages carry `shell`, `catalog`, and per-product tags. Admin writes purge only the affected tags, and stock changes purge a product only when it crosses In stock / Low stock / Sold out, not on every checkout reservation. The page shell stays shared even for cookied shoppers because the one personal detail, the cart count, loads from a small private fragment.
-- **Provider keys are write-only.** Stripe, Lightning, and email credentials are entered in Admin, encrypted under a KEK before they reach D1, and never displayed again. The Worker itself needs exactly two secrets.
+- **Provider keys are write-only.** Payment and email credentials are entered in Admin and encrypted under a KEK before they reach D1. The Worker itself needs two secrets.
 - **Refactors are gated by equivalence tests.** The Vitest suite (70 test files) renders `.astro` components through AstroContainer and includes contract tests plus rendering baselines, so template extractions have to prove they didn't change the output a customer sees.
 - **The same store serves people and agents.** Catalog and checkout are exposed as HTML, as JSON (`/api/products`, `/api/checkout`), and over MCP — all three reach the same checkout, so an agent can browse the catalog and settle a Lightning invoice with no human in the loop.
 
@@ -86,7 +84,7 @@ A few decisions in here are worth reading even if you never deploy a store:
 | Styling | Tailwind CSS v4 (`@tailwindcss/vite`) |
 | Data | Cloudflare D1 (SQLite) — products, orders |
 | Images | Cloudflare R2 — zero egress |
-| Payments | Stripe Checkout, Bitcoin Lightning (phoenixd / LNbits), OpenNode, or demo |
+| Payments | Paystack, pay on delivery, Bitcoin Lightning (phoenixd / LNbits), OpenNode, or demo |
 
 ## Quick start (local)
 
@@ -116,15 +114,9 @@ Covers the pure functions — `slugify`, the FTS search sanitizer + edit-distanc
 
 ### Testing payments locally
 
-Paste your `sk_test_…` key in **Admin → Settings → Payments → Card (Stripe)**, then forward Stripe events to your dev server with the [Stripe CLI](https://docs.stripe.com/stripe-cli):
+Save a Paystack test secret key in **Admin → Settings → Payments → Paystack**. Use a reachable HTTPS test deployment to exercise the Paystack return and set its webhook URL to `/api/webhook/paystack`. The built-in Demo checkout runs locally without a provider account.
 
-```sh
-stripe listen --forward-to localhost:4321/api/webhook
-# paste the printed whsec_… into Settings → Payments → Card (Stripe) → webhook signing secret
-stripe trigger checkout.session.completed
-```
-
-The order shows up in `/admin` (and in D1: `npx wrangler d1 execute minshop-db --local --command "SELECT * FROM orders"`).
+The paid order appears in **Admin → Orders**. Use Local Explorer to inspect the local database during development.
 
 ## Deploy
 
@@ -175,7 +167,7 @@ openssl rand -base64 32 | npx wrangler secret put SECRETS_KEK   # encrypts the k
 npm run deploy                     # migrate, build, deploy, then purge shared cache if enabled
 ```
 
-Then open the site — it funnels to the **setup wizard**: set the admin password (required to finish; until then `/admin/setup` is open, so do it right away or front `/admin` with Access), then paste your payment keys in **Settings → Payments**. Finally point a **production Stripe webhook** at `https://<your-host>/api/webhook/stripe` (events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, and `charge.refunded`; async success fulfils delayed methods, failure/expiry releases held inventory, and `charge.refunded` keeps refunds made in the Stripe Dashboard — including partial ones — in sync with your order totals) and paste its `whsec_…` signing secret in the same card. Tear an instance down with `npm run destroy:cf <slug>`; reset its data in place with `npm run reset:remote`.
+Finish the **setup wizard** at `/admin/setup` and set the admin password. In **Settings → Payments**, save your Paystack key, then configure `https://<your-host>/api/webhook/paystack` in the Paystack dashboard. Save the separate webhook signing secret if you enable one. For a store with historical Stripe orders, keep its Stripe webhook and keys available for settlement and refunds.
 
 ## Admin auth
 
@@ -306,17 +298,16 @@ Checkout and the webhook depend on a `PaymentProvider` port (`src/features/payme
 
 | Rail | What it is | Setup (all in Settings → Payments) |
 |---|---|---|
-| `stripe` *(default)* | Hosted card checkout | paste the secret key + webhook signing secret |
+| `paystack` *(default)* | Hosted card and mobile money checkout in GHS | Save the Paystack secret key and configure `/api/webhook/paystack`. Save the separate signing secret if enabled in Paystack. |
+| `pay_on_delivery` | Payment collected by staff after an eligible delivery | Configure Ghana delivery rates in **Admin → Shipping** and eligible regions in **Payments**. Greater Accra is the initial eligible region. |
 | `lightning` | Bitcoin Lightning via a **self-hosted** node — minshop mints a BOLT11 invoice and renders its own `/pay` page (QR + `lightning:` link), then confirms settlement | run **phoenixd** or **LNbits** (below); enter its URL + key |
-| `opennode` | **Hosted** Lightning checkout (custodial processor) — redirect + webhook, like Stripe | paste the OpenNode API key |
+| `opennode` | **Hosted** Lightning checkout (custodial processor) — redirect + webhook | paste the OpenNode API key |
 
-Two ports, nested: the outer `PaymentProvider` (stripe / lightning / opennode) and an inner `LightningBackend` (phoenixd / lnbits) shared by the self-rendered flow. Adding another node is one adapter file.
+The storefront collects shipping details before payment and uses the selected rate to calculate the total. Paystack requires a customer email, including for digital-only carts. A signed webhook or the customer's return starts server-side verification. The order is recorded only after the verified reference, amount, and currency match the pending checkout.
 
-**How settlement is trusted.** Lightning webhooks are treated as an untrusted *nudge* — on receipt minshop **re-polls the node** for the payment (the authority), so a forged webhook can't fake a sale. The `/pay` page also settles on load by polling, so it works even with no public webhook (e.g. local dev). Orders stay "paid-only": unpaid invoices live in a `pending_payments` table, never in `orders`.
+Pay-on-delivery requests reserve stock and appear in **Admin → Orders → Pay on delivery**. Staff record payment after collection or cancel the request to return stock. Paid orders continue through the existing order and receipt flow. Historical Stripe orders keep their settlement and refund handlers. Record Paystack refunds in Admin after issuing them in Paystack.
 
-**Shipping (in-app rails).** When shipping is enabled, the Lightning, OpenNode, and Demo carts route through minshop's own `/checkout` page — a server-rendered address + shipping-option step priced from the Admin-managed zones (see [Shipping](#shipping-and-order-email)) — so the invoice total includes shipping and the address + email land on the order, same as Stripe. The Demo rail arrives with a sample address prefilled (it ships nowhere; the step exists to exercise the real rate configuration). Programmatic checkout accepts the same address as a `ship_to` object. (Stripe keeps its own hosted address/shipping collection, unchanged.)
-
-**Limitations (Lightning).** **Tax** and promo codes are still Stripe-Checkout features and are skipped on the Lightning path — to charge tax on a non-Stripe rail you'd compute it yourself (e.g. Stripe's Tax *Calculation* API) and add it to the total. No automatic refunds (Lightning can't reverse in place). Invoices are priced in sats from a BTC spot rate fetched at checkout (`payments.lightning.rateUrl`, default Coinbase — no key).
+For manual courier dispatch in Accra, create a zone in **Admin → Shipping** with Ghana as the country and Greater Accra as the region. Set a flat rate based on quotes from your dispatch location. Add a separate Ghana-wide zone only if you also serve other Ghanaian regions.
 
 ### Running phoenixd (recommended self-hosted backend)
 
@@ -344,7 +335,7 @@ src/
     pages/      Markdown pages: rendering, slugs, layout presets, save/media sync
     products/   catalog data, forms, inventory, image handling
     orders/     order data, reservations, tracking
-    payments/   provider port + Stripe, Lightning, OpenNode, demo adapters
+    payments/   provider port + Paystack, pay on delivery, Lightning, OpenNode, Demo
     settings/   runtime D1 settings
     storage/    provider port + R2 adapter
   pages/
@@ -387,7 +378,7 @@ Most settings are **runtime** — changed in **`/admin/settings`**, stored in a 
 - **General** — store name.
 - **Features** — cart/checkout, "Buy now", discounts, tax, customer accounts, shipping, and upload optimization.
 - **Images** — original delivery or responsive Cloudflare on-demand transformations.
-- **Payments** — one card per rail (Stripe / Lightning / OpenNode / Demo): its on/off toggle, config (node URLs, default rail), and keys.
+- **Payments** — Paystack credentials, eligible pay-on-delivery regions, optional payment methods, and the default online method.
 - **Email** — on/off, provider (Resend / Cloudflare), from-address, key, send-test button.
 - **Bot protection** — Turnstile toggle + sitekey + secret.
 - **Search** — keyword (FTS5) vs semantic (Workers AI + Vectorize) + reindex.
@@ -458,9 +449,9 @@ hardening for a high-traffic paid deployment.
 
 ### Shipping and order email
 
-- **Shipping** — managed at **Admin → Shipping** (zones, rates, free-over thresholds, packaging weight). Each zone has `countries` (ISO alpha-2, or "Rest of world", matched top-to-bottom), one or more rates, and an optional free-shipping threshold. A rate is priced **flat**, **by order weight** (ordered bands: the shipment weight selects one band, they are not accumulated), or as **local pickup** (free or a flat fee; never disqualified by weight — the shopper carries it). `src/store.config.ts` supplies the defaults for a brand-new store and is ignored once shipping is saved in Admin.
+- **Shipping** — manage zones, flat rates, weight bands, pickup, and packaging weight in **Admin → Shipping**. A regional zone covers one country and one or more named regions. It takes priority over a country-wide zone. A country with only regional zones serves only the listed regions, even if you have a Rest of world zone. The saved Admin settings take precedence over `src/store.config.ts`.
 
-  A zone offers at most **five** options including a synthesized "Free shipping" — Stripe Checkout's maximum, applied to every rail so all rails quote identically.
+  **Free shipping** is configured per zone. Set a minimum order subtotal, or enter zero for no minimum. Optionally set a maximum packed weight or require prepaid payment. All selected conditions must pass, and the order needs an eligible delivery service. A zone can offer up to five options, including free shipping.
 
 - **Product descriptions** — plain text or Markdown, rendered with the same sanitized renderer as Pages (raw HTML is escaped, dangerous URL schemes filtered) and each theme's prose styles. Meta/OpenGraph descriptions, JSON-LD, `llms.txt`, and search embeddings all use the stripped plain text; the catalog API returns the raw Markdown source.
 
@@ -675,7 +666,7 @@ Each product is self-describing — `id` is the prefixed public ID (`prod_…`; 
 }
 ```
 
-When shipping is enabled, `ship_to` is required for every rail that collects the address itself (Lightning, OpenNode, Demo); `shipping_label` is optional and defaults to the first rate for `ship_to.country`. For **Stripe**, pass an optional `ship_country` (ISO alpha-2) instead — the session is priced for that country and Stripe collects an address only there; without it the first Stripe-supported configured country is used. When shipping is off, omit these fields. A successful Lightning response includes:
+For a shipped order, pass a `ship_to` address and optionally a `shipping_label`. Include the region in `ship_to.state` when the country has regional rates. The label defaults to the first eligible option. For a Paystack order without shipping, pass the customer's `email` at the top level. Pay on delivery is selected through the storefront checkout. A successful Lightning response includes:
 
 ```json
 {
@@ -700,17 +691,11 @@ The order is recorded only after the existing settlement verifier confirms payme
 ```sh
 node scripts/agent-demo.mjs https://<your-host> "warm hat" 40
 # Search "warm hat" under 40: 3 in-stock candidate(s)
-#   USD 32  Merino Wool Beanie  [merino-wool-beanie]   ← picked (most relevant in budget)
-# → prints the full Stripe checkout URL
+#   GHS 32  Merino Wool Beanie  [merino-wool-beanie]
+# Prints the Lightning invoice and polls its order-status URL.
 ```
 
-Or just ask any tool-using LLM:
-
-> "Using `<host>/api/products`, find a warm hat under $40, then `POST /api/checkout` with `{items:[{product_id,quantity}]}` (the catalog's `prod_…` id) and give me the checkout URL."
-
-Complete payment with the Stripe **test** card `4242 4242 4242 4242` (any future expiry/CVC/postal) — prod runs Stripe test keys, so **nothing is charged**; the order then appears in `/admin → Orders`.
-
-> **Gotcha:** the checkout URL's `#`-fragment carries the session token — copy/print it **whole**. A truncated link yields Stripe's "Something went wrong".
+This example requires a configured Lightning backend and an item eligible for checkout without shipping. Paystack testing follows the setup above.
 
 ## Cost
 
