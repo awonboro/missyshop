@@ -10,6 +10,12 @@ test_port="${D1_TEST_PORT:-8791}"
 
 cleanup() {
   if [[ -n "$worker_pid" ]] && kill -0 "$worker_pid" 2>/dev/null; then
+    # Stop Wrangler's whole process tree on Windows so workerd releases SQLite files.
+    local windows_pid
+    if [[ -r "/proc/$worker_pid/winpid" ]] &&
+      windows_pid="$(cat "/proc/$worker_pid/winpid" 2>/dev/null)"; then
+      MSYS2_ARG_CONV_EXCL='*' taskkill.exe /PID "$windows_pid" /T /F >/dev/null 2>&1 || true
+    fi
     kill "$worker_pid" 2>/dev/null || true
     wait "$worker_pid" 2>/dev/null || true
   fi
