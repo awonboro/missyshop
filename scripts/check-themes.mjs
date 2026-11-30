@@ -28,7 +28,7 @@
  * Usage: node scripts/check-themes.mjs [dir...]
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join, normalize, relative } from 'node:path';
+import { dirname, join, normalize, relative, sep } from 'node:path';
 import { THEMES_DIR, discoverThemeIds } from './themes.mjs';
 
 const CONTROLS_DIR = 'src/features/storefront/controls';
@@ -139,6 +139,11 @@ function importsOf(source) {
   return found;
 }
 
+// The policy paths use forward slashes on every platform.
+function repoPath(file) {
+  return relative('.', file).split(sep).join('/') || '.';
+}
+
 /** Resolve a relative specifier to an actual file, repo-relative. */
 async function resolveLocal(specifier, fromFile) {
   if (!specifier.startsWith('.')) return null;
@@ -150,7 +155,7 @@ async function resolveLocal(specifier, fromFile) {
   ];
   for (const candidate of candidates) {
     try {
-      if ((await stat(candidate)).isFile()) return candidate;
+      if ((await stat(candidate)).isFile()) return repoPath(candidate);
     } catch {
       // Keep trying; an unresolvable specifier is reported by the caller.
     }
@@ -168,7 +173,7 @@ async function* walk(dir) {
     return;
   }
   for (const entry of entries) {
-    const full = join(dir, entry.name);
+    const full = repoPath(join(dir, entry.name));
     if (entry.isDirectory()) yield* walk(full);
     else if (SOURCE_EXTENSIONS.some((extension) => entry.name.endsWith(extension))) yield full;
   }
@@ -281,7 +286,7 @@ async function checkEntry(entry, rootDir, policy) {
 
 const paths = process.argv.slice(2);
 for (const rawRoot of paths.length > 0 ? paths : defaultPaths()) {
-  const root = rawRoot.replace(/\/+$/, '');
+  const root = repoPath(rawRoot);
   // A root named `controls` takes the core-control policy. Matching the
   // directory name rather than one hardcoded path lets the same checker be
   // pointed at a candidate theme or a future preset.
